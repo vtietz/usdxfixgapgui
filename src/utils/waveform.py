@@ -64,10 +64,14 @@ def create_waveform_image(audio_file, image_path, color, width=1920, height=1080
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,  # 30 second timeout for safety
             )
         else:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            result = subprocess.run(
+                command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
+            )
 
         # Check if ffmpeg succeeded
         if result.returncode != 0:

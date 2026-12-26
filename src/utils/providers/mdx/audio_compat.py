@@ -49,7 +49,7 @@ def _convert_to_wav(audio_file: str, duration_sec: Optional[float] = None) -> st
     cmd.append(temp_wav)
 
     logger.debug("Converting %s to WAV...", audio_file)
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
     if result.returncode != 0:
         os.remove(temp_wav)
@@ -112,7 +112,7 @@ def get_audio_info_compat(audio_file: str) -> torchaudio.AudioMetaData:
     if _needs_conversion(audio_file):
         # Use ffprobe to get duration directly
         cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration,sample_rate", "-of", "json", audio_file]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
         if result.returncode != 0:
             raise RuntimeError(f"Failed to probe audio file: {result.stderr}")
