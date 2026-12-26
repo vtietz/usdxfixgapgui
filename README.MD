@@ -55,7 +55,7 @@ The app uses state-of-the-art AI vocal separation (Meta's Demucs) with smart chu
 2. **Detect Gaps**
    - Select songs to analyze (or use "Detect All")
    - Click "Detect Gap" button
-   - AI analyzes audio and finds vocal onset timing
+   - AI isolates the vocals and compares them with the opening phrases of the chart
    - Results show: detected GAP, difference (ms), status
 
 3. **Review Results**
@@ -75,6 +75,7 @@ The app uses state-of-the-art AI vocal separation (Meta's Demucs) with smart chu
 **Status Column**:
 - ✅ **MATCH** - Detected GAP matches original (within 500ms tolerance)
 - ⚠️ **MISMATCH** - Significant difference detected, review recommended
+- 🔍 **REVIEW** - Vocals do not clearly support a GAP. The waveform shows the reason and the current GAP is kept
 - 🔄 **PROCESSING** - Detection in progress
 - ❌ **ERROR** - Detection failed, check logs
 

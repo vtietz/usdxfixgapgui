@@ -7,9 +7,10 @@ establishing a consistent contract for pluggable detection strategies.
 
 import logging
 from abc import ABC, abstractmethod
-from typing import List, Tuple, Optional, Callable
+from typing import Optional, Callable
 
 from common.config import Config
+from utils.result_types import VocalActivity
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +29,7 @@ class IDetectionProvider(ABC):
     Lifecycle:
         1. Provider instantiated via factory with Config
         2. get_vocals_file() creates/retrieves vocals or preview audio
-        3. detect_silence_periods() analyzes audio for silence/speech boundaries
+        3. detect_vocal_activity() finds voice activity and onset candidates
         4. compute_confidence() calculates detection quality metric
         5. get_method_name() identifies provider for logging/UI
     """
@@ -58,8 +59,8 @@ class IDetectionProvider(ABC):
         """
         Get or create vocals/preview file for gap detection.
 
-        This method is responsible for generating the audio file that will be
-        analyzed for silence/speech boundaries. Implementations may:
+        This method is responsible for generating the isolated vocals used for
+        preview and waveform display. Implementations may:
         - Perform AI-based vocal separation (MDX-Net)
         - Create vocal-forward preview (HPSS + VAD)
         - Extract and separate time windows for analysis
@@ -85,40 +86,30 @@ class IDetectionProvider(ABC):
         """
 
     @abstractmethod
-    def detect_silence_periods(
+    def detect_vocal_activity(
         self,
         audio_file: str,
-        vocals_file: str,
-        original_gap_ms: Optional[float] = None,
+        start_ms: float,
+        end_ms: float,
         check_cancellation: Optional[Callable[[], bool]] = None,
-    ) -> List[Tuple[float, float]]:
+    ) -> VocalActivity:
         """
-        Detect silence or speech boundary periods in audio.
+        Detect voice activity and onset candidates in a region of the original audio.
 
-        **IMPORTANT SEMANTIC NOTE:**
-        Providers return different segment types based on their detection strategy:
-        - Speech-centric providers (VAD preview): Return SPEECH segments (start, end)
-        - Silence-centric providers (AI vocal separation): Return SILENCE segments (start, end)
-
-        The orchestration layer (detect_gap.perform) handles routing to appropriate
-        boundary selection logic based on get_method_name().
+        Repeated calls with a growing region should reuse earlier work.
 
         Args:
             audio_file: Absolute path to original audio file
-            vocals_file: Absolute path to vocals/preview file from get_vocals_file()
+            start_ms: Region start, may lie before the audio
+            end_ms: Region end, may lie beyond the audio
             check_cancellation: Optional callback returning True if cancelled
 
         Returns:
-            List of (start_ms, end_ms) tuples representing silence OR speech periods.
-            Empty list if no periods detected.
+            Voice activity covering at least the requested region within the audio. The onset list is
+            empty when no usable onset exists. An onset at 0 ms is a regular result.
 
         Raises:
-            DetectionFailedError: If silence/speech detection fails
-
-        Invariants:
-            - Tuples are sorted by start_ms ascending
-            - start_ms < end_ms for all tuples
-            - Periods do not overlap
+            DetectionFailedError: If decoding, separation or detection fails, or on cancellation
         """
 
     @abstractmethod

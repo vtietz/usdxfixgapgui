@@ -6,6 +6,17 @@ from actions.gap_actions import GapActions
 from model.gap_info import GapInfoStatus
 from model.song import SongStatus
 from test_utils.result_factory import create_match_result, create_mismatch_result
+from utils.result_types import DetectionOutcome
+from workers.detect_gap import GapDetectionResult
+
+
+def test_queue_leaves_missing_notes_to_worker(app_data, song_factory):
+    """Cached songs have no notes yet. The worker loads them instead of getting an empty chart."""
+    song = song_factory(title="Cached")
+    song.notes = None
+    with patch("actions.gap_actions.DetectGapWorker") as worker_class:
+        GapActions(app_data)._detect_gap(song)
+    assert worker_class.call_args.args[0].notes is None
 
 
 class TestDetectGapFinished:
@@ -139,6 +150,58 @@ class TestDetectGapFinished:
             assert song.gap_info.detected_gap == 1200
             assert song.gap_info.diff == 200
 
+    def _finish(self, app_data, song, result):
+        with (
+            patch("actions.gap_actions.run_async", side_effect=lambda coro: coro.close()),
+            patch("actions.gap_actions.AudioActions"),
+        ):
+            GapActions(app_data)._on_detect_gap_finished(song, result)
+
+    def test_genuine_zero_replaces_previous_detection(self, app_data, song_factory):
+        """Test: Supported GAP of 0 with zero diff is stored, not mistaken for a missing value"""
+        song = song_factory(title="Zero", gap=0)
+        song.gap_info.original_gap = 800
+        song.gap_info.detected_gap = 1200
+        song.gap_info.diff = 1200
+        result = create_match_result(song.txt_file, detected_gap=0)
+        result.original_gap = 0
+
+        self._finish(app_data, song, result)
+
+        assert (song.gap_info.original_gap, song.gap_info.detected_gap, song.gap_info.diff) == (0, 0, 0)
+        assert song.status == SongStatus.MATCH
+
+    def test_missing_onset_clears_previous_detection(self, app_data, song_factory):
+        """Test: Without evidence there is no proposal, a reason is stored, and the song needs review"""
+        song = song_factory(title="Miss", gap=1000)
+        song.gap_info.detected_gap = 1200
+        song.gap_info.diff = 200
+        result = GapDetectionResult(song.txt_file)
+        result.outcome = DetectionOutcome.NO_ONSET
+        result.reason = "No usable vocal onset found"
+        result.status = GapInfoStatus.REVIEW
+
+        self._finish(app_data, song, result)
+
+        assert song.gap_info.detected_gap is None
+        assert song.gap_info.diff is None
+        assert song.gap_info.outcome_reason == "No usable vocal onset found"
+        assert song.status == SongStatus.REVIEW
+        assert song.gap == 1000
+
+    def test_cancellation_keeps_previous_detection(self, app_data, song_factory):
+        """Test: A result without outcome leaves the last proposal untouched"""
+        song = song_factory(title="Cancelled", gap=1000)
+        song.gap_info.detected_gap = 1200
+        song.gap_info.detection_outcome = DetectionOutcome.SUPPORTED
+        song.gap_info.status = GapInfoStatus.MISMATCH
+
+        self._finish(app_data, song, GapDetectionResult(song.txt_file))
+
+        assert song.gap_info.detected_gap == 1200
+        assert song.gap_info.detection_outcome == DetectionOutcome.SUPPORTED
+        assert song.gap_info.status == GapInfoStatus.MISMATCH
+
     def test_no_normalization_when_auto_normalize_disabled(self, app_data, song_factory, tmp_path):
         """Test: Normalization is NOT scheduled when auto_normalize=False"""
         audio_file = tmp_path / "audio.mp3"
@@ -220,7 +283,7 @@ class TestDetectGapFinished:
 
             # Assert: gap_info was NOT modified
             # (gap_info should still have default/initial values)
-            assert song.gap_info.detected_gap is None or song.gap_info.detected_gap == 0
+            assert song.gap_info.detected_gap is None
 
     def test_song_cache_updated_after_gap_detection(self, app_data, song_factory, fake_run_async):
         """Test: Song cache is updated after gap detection to persist status across restarts"""

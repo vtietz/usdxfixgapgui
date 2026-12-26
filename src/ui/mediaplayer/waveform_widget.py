@@ -3,7 +3,12 @@ import logging
 from PySide6.QtWidgets import QLabel, QWidget, QSizePolicy
 from PySide6.QtGui import QPainter, QPen, QPixmap, QColor
 from PySide6.QtCore import Qt, Signal, QEvent
-from ui.mediaplayer.gap_marker_colors import PLAYHEAD_COLOR, DETECTED_GAP_COLOR, REVERT_GAP_COLOR
+from ui.mediaplayer.gap_marker_colors import (
+    DETECTED_GAP_COLOR,
+    PLAYHEAD_COLOR,
+    REVERT_GAP_COLOR,
+    REVIEW_NOTICE_COLOR,
+)
 from utils.time_position import time_to_pixel, time_to_normalized_position
 
 logger = logging.getLogger(__name__)
@@ -42,6 +47,7 @@ class WaveformWidget(QLabel):
         self.original_gap_ms = None  # Original gap marker (orange)
         self.current_gap_ms = None  # Current gap marker (blue)
         self.detected_gap_ms = None  # Detected gap marker (green)
+        self.review_notice = ""  # Why there is no detected gap marker
 
         self.installEventFilter(self)
 
@@ -81,6 +87,11 @@ class WaveformWidget(QLabel):
                 pen = QPen(DETECTED_GAP_COLOR, 3)
                 painter.setPen(pen)
                 painter.drawLine(detected_x, 0, detected_x, overlay_height)
+
+        # 3. Explain a missing detected gap marker
+        if self.review_notice:
+            painter.setPen(REVIEW_NOTICE_COLOR)
+            painter.drawText(8, 14, self.review_notice)
 
         painter.end()
 
@@ -155,6 +166,11 @@ class WaveformWidget(QLabel):
         self.detected_gap_ms = detected_gap_ms
         self.overlay.update()  # Trigger repaint to show markers
         self.update()  # Also update the main widget to ensure proper sync
+
+    def set_review_notice(self, notice: str):
+        """Show why there is no detected gap marker. An empty string removes the notice."""
+        self.review_notice = notice
+        self.overlay.update()
 
     def set_original_audio_duration(self, duration_ms: int):
         """Set the original audio duration for correct timeline mapping in vocals mode.

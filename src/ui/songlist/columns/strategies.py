@@ -112,7 +112,7 @@ class DetectedGapColumn:
         return 6
 
     def format_display(self, song: Song, cache_entry: Optional[dict]) -> str:
-        if song.gap_info:
+        if song.gap_info and song.gap_info.detected_gap is not None:
             return str(song.gap_info.detected_gap)
         return ""
 
@@ -130,7 +130,7 @@ class DiffColumn:
         return 7
 
     def format_display(self, song: Song, cache_entry: Optional[dict]) -> str:
-        if song.gap_info:
+        if song.gap_info and song.gap_info.diff is not None:
             return str(song.gap_info.diff)
         return ""
 

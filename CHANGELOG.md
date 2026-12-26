@@ -8,10 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- New: REVIEW status with a visible reason when the vocals do not clearly support a GAP
 
 ### Fixed
+- Fix: Missed vocal onsets are no longer saved and offered as GAP 0 (old ambiguous zeros are detected again)
+- Fix: Vocals in the noise estimation window no longer hide later onsets
 
 ### Changed
+- Change: GAP detection aligns several charted phrases with the vocals instead of using a single onset
 
 ---
 

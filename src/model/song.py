@@ -22,6 +22,7 @@ class SongStatus(Enum):
     UPDATED = "UPDATED"
     MATCH = "MATCH"
     MISMATCH = "MISMATCH"
+    REVIEW = "REVIEW"
     MISSING_AUDIO = "MISSING_AUDIO"
     ERROR = "ERROR"
 
@@ -173,6 +174,8 @@ class Song:
         """Human-readable status text - returns error message if status is ERROR"""
         if self.status == SongStatus.ERROR and self.error_message:
             return self.error_message
+        if self.status == SongStatus.REVIEW and self.gap_info and self.gap_info.outcome_reason:
+            return f"{self.status.value}: {self.gap_info.outcome_reason}"
         return self.status.value
 
     @property
@@ -235,6 +238,8 @@ class Song:
             self.status = SongStatus.MATCH
         elif info.status == GapInfoStatus.MISMATCH:
             self.status = SongStatus.MISMATCH
+        elif info.status == GapInfoStatus.REVIEW:
+            self.status = SongStatus.REVIEW
         elif info.status == GapInfoStatus.ERROR:
             self.status = SongStatus.ERROR
             # Copy error message from gap_info to song, with fallback for legacy data
@@ -293,6 +298,11 @@ class Song:
         if "_status" not in state:
             normalized = self._normalize_status_value(legacy_status) if legacy_status else SongStatus.NOT_PROCESSED
             self._status = normalized
+        # The gap info drops ambiguous legacy detections, which invalidates a status derived from them
+        gap_info = getattr(self, "_gap_info", None)
+        if self._status in (SongStatus.MATCH, SongStatus.MISMATCH) and gap_info:
+            if gap_info.status == GapInfoStatus.NOT_PROCESSED:
+                self._status = SongStatus.NOT_PROCESSED
         if "_status_changed_at" not in state:
             self._status_changed_at = None
         if "_status_changed_str" not in state:

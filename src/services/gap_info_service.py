@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Optional
 from model.gap_info import GapInfo, GapInfoStatus
 from utils import files
+from utils.result_types import DetectionOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -91,9 +92,9 @@ class GapInfoService:
 
         # Load all properties
         gap_info.original_gap = data.get("original_gap", 0)
-        gap_info.detected_gap = data.get("detected_gap", 0)
+        gap_info.detected_gap = data.get("detected_gap")
         gap_info.updated_gap = data.get("updated_gap", 0)
-        gap_info.diff = data.get("diff", 0)
+        gap_info.diff = data.get("diff")
         gap_info.duration = data.get("duration", 0)
         gap_info.processed_time = data.get("processed_time", "")
         gap_info.silence_periods = data.get("silence_periods", [])
@@ -112,6 +113,11 @@ class GapInfoService:
         gap_info.error_message = data.get("error_message", None)
         gap_info.processed_txt_signature = data.get("processed_txt_signature")
         gap_info.processed_audio_signature = data.get("processed_audio_signature")
+        gap_info.alignment_confidence = data.get("alignment_confidence")
+        outcome = data.get("detection_outcome")
+        gap_info.detection_outcome = DetectionOutcome(outcome) if outcome else None
+        gap_info.outcome_reason = data.get("outcome_reason")
+        gap_info.discard_ambiguous_legacy_detection()
 
     @staticmethod
     async def save(gap_info: GapInfo, *, refresh_timestamp: bool = True) -> bool:
@@ -169,6 +175,9 @@ class GapInfoService:
                 "preview_wav_path": gap_info.preview_wav_path,
                 "waveform_json_path": gap_info.waveform_json_path,
                 "confidence": gap_info.confidence,
+                "alignment_confidence": gap_info.alignment_confidence,
+                "detection_outcome": gap_info.detection_outcome.value if gap_info.detection_outcome else None,
+                "outcome_reason": gap_info.outcome_reason,
                 "detected_gap_ms": gap_info.detected_gap_ms,
                 "first_note_ms": gap_info.first_note_ms,
                 "tolerance_band_ms": gap_info.tolerance_band_ms,
@@ -224,6 +233,7 @@ class GapInfoService:
             "NOT_PROCESSED": GapInfoStatus.NOT_PROCESSED,
             "MATCH": GapInfoStatus.MATCH,
             "MISMATCH": GapInfoStatus.MISMATCH,
+            "REVIEW": GapInfoStatus.REVIEW,
             "ERROR": GapInfoStatus.ERROR,
             "UPDATED": GapInfoStatus.UPDATED,
             "SOLVED": GapInfoStatus.SOLVED,

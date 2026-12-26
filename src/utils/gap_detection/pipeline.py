@@ -1,25 +1,21 @@
-"""Gap detection pipeline - modular implementation.
+"""Gap detection pipeline.
 
-This module provides gap detection that breaks
-down the monolithic perform() function into pure, testable components.
+Input -> Validate -> Normalize -> Separate vocals -> Align chart -> Output
 
-Architecture:
-    Input -> Validate -> Normalize -> Detect -> Post-process -> Output
-
-Each step is a pure function with clear inputs/outputs and no side effects.
-This improves testability, maintainability, and code clarity.
+I/O happens in the detection provider. The alignment decision is pure logic in utils.gap_detection.alignment.
 """
 
 import logging
 import os
 from dataclasses import dataclass
-from typing import List, Tuple, Optional, Callable, Sequence
+from typing import Optional, Callable
 
 import utils.audio as audio
 import utils.files as files
 from common.config import Config
-from utils.providers import get_detection_provider
-from utils.result_types import DetectGapResult
+from utils.gap_detection.alignment import AlignmentResult, ChartAligner, ChartTiming
+from utils.providers import IDetectionProvider, get_detection_provider
+from utils.result_types import DetectGapResult, DetectionOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +46,6 @@ class GapDetectionContext:
             raise ValueError("Audio file path is required")
         if not os.path.exists(self.audio_file):
             raise FileNotFoundError(f"Audio file not found: {self.audio_file}")
-        if self.original_gap_ms < 0:
-            raise ValueError("Original gap cannot be negative")
         if not self.config:
             raise ValueError("Config is required for gap detection")
 
@@ -61,7 +55,7 @@ def validate_inputs(audio_file: str, original_gap: int, audio_length: Optional[i
 
     Args:
         audio_file: Path to audio file
-        original_gap: Original gap value in milliseconds
+        original_gap: Original gap value in milliseconds, negative if the chart starts before the recording
         audio_length: Optional audio length in milliseconds
         config: Configuration object
 
@@ -74,9 +68,6 @@ def validate_inputs(audio_file: str, original_gap: int, audio_length: Optional[i
 
     if not os.path.exists(audio_file):
         raise FileNotFoundError(f"Audio file not found: {audio_file}")
-
-    if original_gap < 0:
-        raise ValueError(f"Original gap cannot be negative: {original_gap}")
 
     if audio_length is not None and audio_length < 0:
         raise ValueError(f"Audio length cannot be negative: {audio_length}")
@@ -204,90 +195,36 @@ def get_or_create_vocals(ctx: GapDetectionContext, check_cancellation: Optional[
     return vocals_file
 
 
-def detect_silence_periods(
-    ctx: GapDetectionContext, vocals_file: str, check_cancellation: Optional[Callable] = None, provider=None
-) -> List[Tuple[float, float]]:
-    """Detect silence periods in vocals file.
-
-    Delegates to detection provider for actual analysis.
+def find_alignment(
+    ctx: GapDetectionContext, chart: ChartTiming, provider: IDetectionProvider, check_cancellation: Optional[Callable]
+) -> AlignmentResult:
+    """Align the chart with the vocals, widening the search around the current GAP until a shift is supported.
 
     Args:
         ctx: Detection context
-        vocals_file: Path to vocals file
+        chart: Opening phrases of the chart
+        provider: Detection provider
         check_cancellation: Optional cancellation callback
-        provider: Optional detection provider (reused if provided)
 
     Returns:
-        List of (start_ms, end_ms) silence periods
+        First supported alignment, otherwise the result of the widest search
     """
-    # Get provider if not provided (for reuse)
-    if provider is None:
-        provider = get_detection_provider(ctx.config)
+    radius_sec = ctx.start_window_sec
+    while True:
+        radius_ms = radius_sec * 1000.0
+        activity = provider.detect_vocal_activity(
+            ctx.audio_file,
+            ctx.original_gap_ms + chart.first_start_ms - radius_ms,
+            ctx.original_gap_ms + chart.end_ms + radius_ms,
+            check_cancellation,
+        )
+        result = ChartAligner(activity, chart).align(ctx.original_gap_ms, radius_ms, ctx.config.gap_tolerance)
+        logger.debug("Search radius %ss: %s (%s)", radius_sec, result.outcome.value, result.reason)
 
-    silence_periods = provider.detect_silence_periods(
-        ctx.audio_file, vocals_file, original_gap_ms=ctx.original_gap_ms, check_cancellation=check_cancellation
-    )
-
-    logger.debug(f"Detected {len(silence_periods)} silence periods")
-    return silence_periods
-
-
-def detect_gap_from_silence(silence_periods: Sequence[Tuple[float, float]], original_gap_ms: float) -> Optional[int]:
-    """Pure function: detect gap from silence periods.
-
-    Returns the END of the first silence period (where vocals start).
-    This is the detected gap value.
-
-    Args:
-        silence_periods: Sequence of (start_ms, end_ms) silence periods
-        original_gap_ms: Expected gap position in milliseconds (unused in current logic)
-
-    Returns:
-        Detected gap in milliseconds (end of first silence period), or 0 if no silence
-
-    Example:
-        >>> periods = [(0, 2600)]
-        >>> detect_gap_from_silence(periods, 0)
-        2600  # Vocals start at end of silence
-    """
-    # If no silence periods found, vocals start immediately
-    if not silence_periods:
-        return 0
-
-    # Return the end of the first silence period
-    # This is where vocals actually start
-    first_silence = silence_periods[0]
-    gap_ms = first_silence[1]  # end_ms
-
-    return int(gap_ms)
-
-
-def should_retry_detection(detected_gap_ms: int, detection_time_sec: int, audio_length_ms: Optional[int]) -> bool:
-    """Pure function: determine if detection should be retried.
-
-    Retry if detected gap is beyond detection window, unless we've
-    already covered the full audio length.
-
-    Args:
-        detected_gap_ms: Detected gap in milliseconds
-        detection_time_sec: Detection window in seconds
-        audio_length_ms: Optional audio length in milliseconds
-
-    Returns:
-        True if detection should be retried with larger window
-    """
-    detection_time_ms = detection_time_sec * 1000
-
-    # Gap is within detection window - success
-    if detected_gap_ms < detection_time_ms:
-        return False
-
-    # Detection window covers full audio - can't expand further
-    if audio_length_ms and detection_time_ms >= audio_length_ms:
-        return False
-
-    # Gap beyond window and room to expand - retry
-    return True
+        exhausted = radius_sec >= ctx.window_max_sec or ctx.window_increment_sec <= 0
+        if exhausted or result.outcome == DetectionOutcome.SUPPORTED or not chart.can_be_verified:
+            return result
+        radius_sec = min(radius_sec + ctx.window_increment_sec, ctx.window_max_sec)
 
 
 def compute_confidence_score(
@@ -325,85 +262,58 @@ def perform(
     default_detection_time: int,
     config: Config,
     overwrite: bool,
+    chart: ChartTiming,
     check_cancellation: Optional[Callable] = None,
 ) -> DetectGapResult:
     """Gap detection pipeline.
 
-    Breaks down gap detection into clear, testable steps.
-    Each step is a pure function where possible.
-
-    Pipeline:
-        1. Validate inputs
-        2. Normalize context
-        3. Get/create vocals file
-        4. Detect silence periods
-        5. Find gap from silence
-        6. Compute confidence
-        7. Return result
-
     Args:
         audio_file: Path to audio file
         tmp_root: Temporary directory root
-        original_gap: Original gap in milliseconds
+        original_gap: Original gap in milliseconds, used as search hint
         audio_length: Optional audio length in milliseconds
         default_detection_time: Default detection window in seconds
         config: Configuration object
         overwrite: Whether to overwrite existing files
+        chart: Opening phrases of the chart, relative to the GAP
         check_cancellation: Optional cancellation callback
 
     Returns:
-        DetectGapResult with detected gap and metadata
+        DetectGapResult with an explicit outcome. It holds a GAP only if the vocals support one.
 
     Raises:
         ValueError: If inputs are invalid
         FileNotFoundError: If audio file not found
-        Exception: If detection fails
+        DetectionFailedError: If detection fails or is cancelled
     """
-    logger.debug(f"Detecting gap for {audio_file}")
+    logger.debug("Detecting gap for %s", audio_file)
 
-    # Step 1: Normalize inputs into context
     ctx = normalize_context(
         audio_file, tmp_root, original_gap, audio_length, default_detection_time, config, overwrite, check_cancellation
     )
 
     # Create provider once for reuse across pipeline (avoid redundant model loads)
     provider = get_detection_provider(ctx.config)
-
-    # Step 2: Get or create vocals file
     vocals_file = get_or_create_vocals(ctx, check_cancellation, provider)
+    alignment = find_alignment(ctx, chart, provider, check_cancellation)
 
-    # Step 3: Detect silence periods
-    silence_periods = detect_silence_periods(ctx, vocals_file, check_cancellation, provider)
+    result = DetectGapResult(
+        outcome=alignment.outcome,
+        reason=alignment.reason,
+        detected_gap=None,
+        silence_periods=[],
+        vocals_file=vocals_file,
+        alignment_confidence=alignment.confidence,
+        detection_method=provider.get_method_name(),
+    )
+    if alignment.gap_ms is None:
+        logger.info("No GAP proposal for %s: %s", audio_file, alignment.reason)
+        return result
 
-    # Step 4: Find gap from silence (pure function)
-    detected_gap = detect_gap_from_silence(silence_periods, ctx.original_gap_ms)
-
-    if detected_gap is None:
-        raise Exception(f"Failed to detect gap in {audio_file}")
-
-    # Validate: gap must be non-negative
-    if detected_gap < 0:
-        logger.warning(
-            f"Detected negative gap ({detected_gap}ms) in {audio_file}. "
-            f"Clamping to 0ms. Silence periods: {silence_periods}"
-        )
-        detected_gap = 0
-
-    # Step 5: Check if we need to retry with larger window
-    if should_retry_detection(detected_gap, ctx.detection_time_sec, ctx.audio_length_ms):
-        logger.info(f"Detected gap {detected_gap}ms beyond detection window. " f"Consider increasing detection time.")
-        # Note: Retry logic not included - failed detection should be handled by caller
-        # Can be re-added if needed with recursive call
-
-    logger.info(f"Detected GAP: {detected_gap}ms in {audio_file}")
-
-    # Step 6: Compute confidence (reuse provider)
-    confidence = compute_confidence_score(ctx, float(detected_gap), check_cancellation, provider)
-
-    # Step 7: Build result
-    result = DetectGapResult(detected_gap, silence_periods, vocals_file)
-    result.detection_method = provider.get_method_name()
-    result.detected_gap_ms = float(detected_gap)
-    result.confidence = confidence
-
+    first_note_ms = alignment.gap_ms + chart.first_start_ms
+    result.detected_gap = round(alignment.gap_ms)
+    result.detected_gap_ms = first_note_ms
+    result.silence_periods = [(0.0, first_note_ms)] if first_note_ms > 0 else []
+    result.confidence = compute_confidence_score(ctx, first_note_ms, check_cancellation, provider)
+    logger.info("Detected GAP: %dms in %s (%s)", result.detected_gap, audio_file, alignment.reason)
     return result

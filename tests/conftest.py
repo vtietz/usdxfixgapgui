@@ -3,7 +3,7 @@ import sys
 import asyncio
 import pytest
 from unittest.mock import Mock
-from typing import Optional
+from typing import Optional, Sequence, Tuple
 
 # Ensure src directory is importable
 PROJECT_ROOT = os.path.dirname(os.path.dirname(__file__))
@@ -251,7 +251,7 @@ def patch_separator(monkeypatch):
     """
     # Patch where it's used, not where it's defined
     monkeypatch.setattr(
-        "utils.providers.mdx.scanner.onset_detector.separate_vocals_chunk", separation_stub.stub_separate_vocals_chunk
+        "utils.providers.mdx_provider.separate_vocals_chunk", separation_stub.stub_separate_vocals_chunk
     )
     yield  # Allow tests to execute
 
@@ -421,10 +421,10 @@ def stub_provider_factory():
     from test_utils.config_stub import ConfigStub
 
     def _create_provider(
-        truth_onset_ms: Optional[float] = None,
+        vocal_phrases_ms: Sequence[Tuple[float, float]] = (),
         confidence_value: float = 0.95,
         raise_on_get_vocals: bool = False,
-        raise_on_detect_silence: bool = False,
+        raise_on_detect_activity: bool = False,
         raise_on_confidence: bool = False,
         tmp_root: Optional[str] = None,
     ):
@@ -432,10 +432,10 @@ def stub_provider_factory():
         config = ConfigStub(tmp_root=tmp_root)
         return StubProvider(
             config=config,  # type: ignore  # ConfigStub duck-types Config for testing
-            truth_onset_ms=truth_onset_ms,
+            vocal_phrases_ms=vocal_phrases_ms,
             confidence_value=confidence_value,
             raise_on_get_vocals=raise_on_get_vocals,
-            raise_on_detect_silence=raise_on_detect_silence,
+            raise_on_detect_activity=raise_on_detect_activity,
             raise_on_confidence=raise_on_confidence,
         )
 

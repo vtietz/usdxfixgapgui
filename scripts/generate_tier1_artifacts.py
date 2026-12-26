@@ -1,7 +1,7 @@
 # flake8: noqa: E402
 """Standalone artifact generator for Tier-1 onset detection tests.
 
-Runs the same synth + detect_onset_in_vocal_chunk pipeline for all scenarios,
+Runs the same synth + detect_vocal_activity pipeline for all scenarios,
 saves images under docs/gap-tests/tier1/, and prints a report.
 
 Usage:
@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from utils.providers.mdx.config import MdxConfig
-from utils.providers.mdx.detection import detect_onset_in_vocal_chunk
+from utils.providers.mdx.detection import compute_rms, detect_vocal_activity
 from test_utils import synth, visualize
 
 
@@ -30,7 +30,9 @@ ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
 
 def run_scenario(name: str, wave: np.ndarray, sr: int, truth_ms: float, config: MdxConfig):
     """Run detection on a scenario and save artifact."""
-    detected = detect_onset_in_vocal_chunk(vocal_audio=wave, sample_rate=sr, chunk_start_ms=0.0, config=config)
+    frame_samples = int(config.frame_duration_ms * sr / 1000)
+    rms_values = compute_rms(wave, frame_samples, config.hop_duration_ms * sr / 1000)
+    detected = next(iter(detect_vocal_activity(rms_values, 0.0, config).onsets_ms), None)
 
     # Generate title
     error_str = f"Δ{detected - truth_ms:+.1f}ms" if detected else "NONE"

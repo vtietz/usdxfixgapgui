@@ -7,13 +7,15 @@ pipeline orchestration without Demucs execution.
 
 import logging
 from pathlib import Path
-from typing import List, Tuple, Optional, Callable
+from typing import Optional, Callable, Sequence, Tuple
 
 import torchaudio
 
 from common.config import Config
 from utils.providers.base import IDetectionProvider
 from utils.providers.exceptions import DetectionFailedError
+from utils.result_types import VocalActivity
+from test_utils.activity_factory import build_activity
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +26,7 @@ class StubProvider(IDetectionProvider):
 
     Behavior:
     - get_vocals_file: Extracts right channel from stereo input (ground-truth vocals)
-    - detect_silence_periods: Returns configurable silence periods
+    - detect_vocal_activity: Returns activity for configurable vocal phrases
     - compute_confidence: Returns fixed or SNR-based confidence score
     - get_method_name: Returns "mdx"
 
@@ -35,10 +37,10 @@ class StubProvider(IDetectionProvider):
     def __init__(
         self,
         config: Config,
-        truth_onset_ms: Optional[float] = None,
+        vocal_phrases_ms: Sequence[Tuple[float, float]] = (),
         confidence_value: float = 0.95,
         raise_on_get_vocals: bool = False,
-        raise_on_detect_silence: bool = False,
+        raise_on_detect_activity: bool = False,
         raise_on_confidence: bool = False,
     ):
         """
@@ -46,23 +48,22 @@ class StubProvider(IDetectionProvider):
 
         Args:
             config: Configuration object (used for interface compliance)
-            truth_onset_ms: Ground truth onset position in ms. If provided,
-                          detect_silence_periods returns [(0, truth_onset_ms)]
+            vocal_phrases_ms: (start_ms, end_ms) of each phrase audible in the vocals
             confidence_value: Fixed confidence score to return (0.0-1.0)
             raise_on_get_vocals: If True, get_vocals_file raises DetectionFailedError
-            raise_on_detect_silence: If True, detect_silence_periods raises
+            raise_on_detect_activity: If True, detect_vocal_activity raises
             raise_on_confidence: If True, compute_confidence raises
         """
         super().__init__(config)
-        self.truth_onset_ms = truth_onset_ms
+        self.vocal_phrases_ms = vocal_phrases_ms
         self.confidence_value = confidence_value
         self.raise_on_get_vocals = raise_on_get_vocals
-        self.raise_on_detect_silence = raise_on_detect_silence
+        self.raise_on_detect_activity = raise_on_detect_activity
         self.raise_on_confidence = raise_on_confidence
 
         # Track method calls for assertions
         self.get_vocals_call_count = 0
-        self.detect_silence_call_count = 0
+        self.detect_activity_calls: list[Tuple[float, float]] = []
         self.compute_confidence_call_count = 0
 
     def get_vocals_file(
@@ -112,33 +113,20 @@ class StubProvider(IDetectionProvider):
 
         return str(dest_path)
 
-    def detect_silence_periods(
+    def detect_vocal_activity(
         self,
         audio_file: str,
-        vocals_file: str,
-        original_gap_ms: Optional[float] = None,
+        start_ms: float,
+        end_ms: float,
         check_cancellation: Optional[Callable[[], bool]] = None,
-    ) -> List[Tuple[float, float]]:
-        """
-        Return configurable silence periods.
+    ) -> VocalActivity:
+        """Return activity for the configured phrases, restricted to the requested region."""
+        self.detect_activity_calls.append((start_ms, end_ms))
 
-        If truth_onset_ms is set, returns [(0.0, truth_onset_ms)] representing
-        silence from start to onset. Otherwise returns empty list.
-        """
-        self.detect_silence_call_count += 1
+        if self.raise_on_detect_activity:
+            raise DetectionFailedError("Stub configured to fail on detect_vocal_activity", provider_name="mdx")
 
-        if self.raise_on_detect_silence:
-            raise DetectionFailedError("Stub configured to fail on detect_silence_periods", provider_name="mdx")
-
-        if self.truth_onset_ms is not None:
-            # Return silence period from 0 to onset (MDX-style)
-            periods = [(0.0, self.truth_onset_ms)]
-            logger.info(f"StubProvider: Returning silence periods: {periods}")
-            return periods
-        else:
-            # No silence periods
-            logger.info("StubProvider: No silence periods configured")
-            return []
+        return build_activity(self.vocal_phrases_ms, max(0.0, start_ms), end_ms)
 
     def compute_confidence(
         self, audio_file: str, detected_gap_ms: float, check_cancellation: Optional[Callable[[], bool]] = None

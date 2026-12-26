@@ -13,7 +13,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 # Cache configuration
-MAX_VOCALS_CACHE_SIZE = 6  # Maximum cached vocals chunks
+MAX_VOCALS_CACHE_SIZE = 12  # Holds the sections of the widest search, so the onset stays available
 
 
 class VocalsCache:

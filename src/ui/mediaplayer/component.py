@@ -124,7 +124,7 @@ class MediaPlayerComponent(QWidget):
         self.save_current_play_position_btn.setToolTip("Save current playback position as gap value (S)")
 
         # "Save detected gap" - green icon (matches AI detection)
-        self.save_detected_gap_btn = QPushButton(" Save detected gap (0 ms)")
+        self.save_detected_gap_btn = QPushButton("  No detected gap")
         self.save_detected_gap_btn.setIcon(make_color_dot_icon(DETECTED_GAP_HEX, diameter=8))
         self.save_detected_gap_btn.setIconSize(QSize(8, 8))
         self.save_detected_gap_btn.setToolTip("Save AI-detected gap value (A)")

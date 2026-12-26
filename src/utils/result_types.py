@@ -6,7 +6,36 @@ the detection pipeline, improving type safety and documentation.
 """
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import List, Tuple, Optional
+
+import numpy as np
+
+
+class DetectionOutcome(Enum):
+    """What the audio evidence says about the chart alignment."""
+
+    SUPPORTED = "SUPPORTED"  # Several charted phrases agree on one GAP
+    UNCERTAIN = "UNCERTAIN"  # Vocals found, but weak, tied or insufficient evidence
+    NO_ONSET = "NO_ONSET"  # No usable vocal onset in the searched region
+
+
+@dataclass
+class VocalActivity:
+    """
+    Voice activity of a separated vocal stem over one region of the source audio.
+
+    Attributes:
+        start_ms: Source-relative position of the first frame
+        hop_ms: Distance between frames
+        active: One boolean per frame, True where vocals are active
+        onsets_ms: Source-relative onset candidates, ascending
+    """
+
+    start_ms: float
+    hop_ms: float
+    active: np.ndarray
+    onsets_ms: List[float] = field(default_factory=list)
 
 
 @dataclass
@@ -46,24 +75,27 @@ class DetectGapResult:
     """
     Results of complete gap detection workflow.
 
-    This is returned by the top-level detect_gap.perform() function and includes
-    all provider results plus additional orchestration metadata like waveform paths.
-
     Attributes:
-        detected_gap: Detected gap position in milliseconds (integer)
-        silence_periods: List of (start_ms, end_ms) tuples for silence/speech regions
+        outcome: Whether the audio supports a concrete GAP
+        reason: Human-readable explanation of the outcome
+        detected_gap: Chart GAP in milliseconds, None unless the outcome is SUPPORTED
+        silence_periods: (start_ms, end_ms) before the first charted phrase, for waveform display
         vocals_file: Path to vocals/preview audio file
-        confidence: Detection confidence score (0.0-1.0), None if unavailable
+        confidence: Onset strength at the first phrase (0.0-1.0), None if unavailable
+        alignment_confidence: Agreement between chart and vocals (0.0-1.0), None without an alignment
         detection_method: Provider identifier that was used
         preview_wav_path: Path to preview audio snippet
         waveform_json_path: Path to waveform JSON data
-        detected_gap_ms: Detected gap as float milliseconds
+        detected_gap_ms: Position of the first charted note in the audio, None unless SUPPORTED
     """
 
-    detected_gap: int
+    outcome: DetectionOutcome
+    reason: str
+    detected_gap: Optional[int]
     silence_periods: List[Tuple[float, float]]
     vocals_file: str
     confidence: Optional[float] = None
+    alignment_confidence: Optional[float] = None
     detection_method: str = "unknown"
     preview_wav_path: Optional[str] = None
     waveform_json_path: Optional[str] = None

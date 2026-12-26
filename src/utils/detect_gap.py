@@ -1,8 +1,9 @@
 import logging
 import os
-from typing import List, Tuple, Optional
+from typing import Optional
 from common.config import Config
 from utils.result_types import DetectGapResult
+from utils.gap_detection.alignment import ChartTiming
 from utils.providers import get_detection_provider
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,7 @@ class DetectGapOptions:
         silence_detect_params: str = "silencedetect=noise=-10dB:d=0.2",
         overwrite: bool = False,
         config: Optional[Config] = None,
+        chart: ChartTiming = ChartTiming(),
     ):
         self.audio_file = audio_file
         self.tmp_root = tmp_root
@@ -30,41 +32,7 @@ class DetectGapOptions:
         self.silence_detect_params = silence_detect_params
         self.overwrite = overwrite
         self.config = config  # Configuration for provider selection
-
-
-def detect_nearest_gap(silence_periods: List[Tuple[float, float]], start_position_ms: float) -> Optional[int]:
-    """Detect the nearest gap before or after the given start position in the audio file."""
-    logger.debug(f"Detecting nearest gap relative to {start_position_ms}ms")
-    logger.debug(f"Silence periods: {silence_periods}")
-
-    # If no silence periods found (vocals start immediately), return 0
-    if not silence_periods:
-        logger.debug("No silence periods found, vocals start at beginning (gap=0)")
-        return 0
-
-    closest_gap_ms = None
-    closest_gap_diff_ms = float("inf")  # Initialize with infinity
-
-    # Evaluate both the start and end of each silence period
-    for start_ms, end_ms in silence_periods:
-        # Calculate the difference from start_position_ms to the start and end of the silence period
-        start_diff = abs(start_ms - start_position_ms)
-        end_diff = abs(end_ms - start_position_ms)
-
-        # Determine which is closer: the start or the end of the silence period
-        if start_diff < closest_gap_diff_ms:
-            closest_gap_diff_ms = start_diff
-            closest_gap_ms = start_ms
-
-        if end_diff < closest_gap_diff_ms:
-            closest_gap_diff_ms = end_diff
-            closest_gap_ms = end_ms
-
-    # If a closest gap was found, return its position rounded to the nearest integer
-    if closest_gap_ms is not None:
-        return int(closest_gap_ms)
-    else:
-        return None
+        self.chart = chart  # Opening phrases the vocals are compared with
 
 
 def get_vocals_file(
@@ -103,8 +71,7 @@ def get_vocals_file(
 def perform(options: DetectGapOptions, check_cancellation=None) -> DetectGapResult:
     """
     Perform gap detection with the given options.
-    Returns a DetectGapResult with the detected gap, silence periods, and vocals file path.
-    Now with extended metadata including confidence, preview, and waveform.
+    Returns a DetectGapResult with an explicit outcome and, if the vocals support one, the detected gap.
     """
     from utils.gap_detection import perform
 
@@ -120,5 +87,6 @@ def perform(options: DetectGapOptions, check_cancellation=None) -> DetectGapResu
         default_detection_time=options.default_detection_time,
         config=options.config,
         overwrite=options.overwrite,
+        chart=options.chart,
         check_cancellation=check_cancellation,
     )

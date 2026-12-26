@@ -2,6 +2,7 @@
 
 from unittest.mock import Mock
 from model.gap_info import GapInfoStatus
+from utils.result_types import DetectionOutcome
 
 
 def create_gap_detection_result(
@@ -39,6 +40,9 @@ def create_gap_detection_result(
     result.silence_periods = silence_periods
     result.duration_ms = duration_ms
     result.status = status
+    result.outcome = DetectionOutcome.SUPPORTED
+    result.reason = "6 of 8 opening phrases match the vocals"
+    result.error = None
 
     return result
 

@@ -9,8 +9,7 @@ from .pipeline import (
     validate_inputs,
     calculate_detection_time,
     normalize_context,
-    detect_gap_from_silence,
-    should_retry_detection,
+    find_alignment,
     perform,
 )
 
@@ -19,7 +18,6 @@ __all__ = [
     "validate_inputs",
     "calculate_detection_time",
     "normalize_context",
-    "detect_gap_from_silence",
-    "should_retry_detection",
+    "find_alignment",
     "perform",
 ]

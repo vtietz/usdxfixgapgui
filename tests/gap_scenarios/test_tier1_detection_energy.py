@@ -18,7 +18,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from utils.providers.mdx.config import MdxConfig  # noqa: E402
-from utils.providers.mdx.detection import detect_onset_in_vocal_chunk  # noqa: E402
+from utils.providers.mdx.detection import compute_rms, detect_vocal_activity  # noqa: E402
 from test_utils import synth, visualize  # noqa: E402
 
 
@@ -56,6 +56,13 @@ def artifact_dir(tmp_path):
 # ============================================================================
 # Helpers
 # ============================================================================
+
+
+def first_onset(vocal_audio: np.ndarray, sample_rate: int, config: MdxConfig) -> float | None:
+    """Return the first onset candidate of a vocal stem that starts at 0 ms."""
+    frame_samples = int(config.frame_duration_ms * sample_rate / 1000)
+    rms_values = compute_rms(vocal_audio, frame_samples, config.hop_duration_ms * sample_rate / 1000)
+    return next(iter(detect_vocal_activity(rms_values, 0.0, config).onsets_ms), None)
 
 
 def assert_onset(actual_ms: float | None, truth_ms: float, tol_ms: float, scenario: str):
@@ -109,9 +116,7 @@ def test_01_abrupt_onset(mdx_cfg_default, artifact_dir):
         sr=44100,
     )
 
-    detected = detect_onset_in_vocal_chunk(
-        vocal_audio=wave, sample_rate=meta["sr"], chunk_start_ms=0.0, config=mdx_cfg_default
-    )
+    detected = first_onset(wave, meta["sr"], mdx_cfg_default)
 
     write_preview_if_enabled(wave, meta["sr"], onset_ms, detected, "01-abrupt-onset", artifact_dir)
     assert_onset(detected, onset_ms, tol_ms=50, scenario="01-abrupt-onset")
@@ -136,9 +141,7 @@ def test_02_gradual_fade_in(mdx_cfg_default, artifact_dir):
         sr=44100,
     )
 
-    detected = detect_onset_in_vocal_chunk(
-        vocal_audio=wave, sample_rate=meta["sr"], chunk_start_ms=0.0, config=mdx_cfg_default
-    )
+    detected = first_onset(wave, meta["sr"], mdx_cfg_default)
 
     write_preview_if_enabled(wave, meta["sr"], onset_ms, detected, "02-gradual-fade-in", artifact_dir)
     assert_onset(detected, onset_ms, tol_ms=200, scenario="02-gradual-fade-in")
@@ -167,9 +170,7 @@ def test_02b_very_gradual_fade_in(mdx_cfg_default, artifact_dir):
         sr=44100,
     )
 
-    detected = detect_onset_in_vocal_chunk(
-        vocal_audio=wave, sample_rate=meta["sr"], chunk_start_ms=0.0, config=mdx_cfg_default
-    )
+    detected = first_onset(wave, meta["sr"], mdx_cfg_default)
 
     write_preview_if_enabled(wave, meta["sr"], onset_ms, detected, "02b-very-gradual-fade-in", artifact_dir)
     # Tighter tolerance with improved settings - should catch onset within 300ms
@@ -200,9 +201,7 @@ def test_03_breathy_start(mdx_cfg_default, artifact_dir):
         sr=44100,
     )
 
-    detected = detect_onset_in_vocal_chunk(
-        vocal_audio=wave, sample_rate=meta["sr"], chunk_start_ms=0.0, config=mdx_cfg_default
-    )
+    detected = first_onset(wave, meta["sr"], mdx_cfg_default)
 
     write_preview_if_enabled(wave, meta["sr"], onset_ms, detected, "03-breathy-start", artifact_dir)
     # Expect detection somewhere between breath start and vocal onset
@@ -238,9 +237,7 @@ def test_04_quiet_vocals_near_threshold(mdx_cfg_default, artifact_dir):
     # Target: RMS slightly above onset_abs_threshold (0.008) and SNR threshold
     wave = wave * 0.15
 
-    detected = detect_onset_in_vocal_chunk(
-        vocal_audio=wave, sample_rate=meta["sr"], chunk_start_ms=0.0, config=mdx_cfg_default
-    )
+    detected = first_onset(wave, meta["sr"], mdx_cfg_default)
 
     write_preview_if_enabled(wave, meta["sr"], onset_ms, detected, "04-quiet-vocals", artifact_dir)
     assert_onset(detected, onset_ms, tol_ms=250, scenario="04-quiet-vocals")
@@ -298,9 +295,7 @@ def test_04b_very_quiet_vocals_early_start(mdx_cfg_sensitive, artifact_dir):
     wave = synth.add_noise_floor(wave, level_db=-60.0, sr=44100)
     wave = synth.normalize_peak(wave, peak=0.9)
 
-    detected = detect_onset_in_vocal_chunk(
-        vocal_audio=wave, sample_rate=44100, chunk_start_ms=0.0, config=mdx_cfg_sensitive
-    )
+    detected = first_onset(wave, 44100, mdx_cfg_sensitive)
 
     write_preview_if_enabled(wave, 44100, early_onset_ms, detected, "04b-normal-early-vocals", artifact_dir)
 
@@ -313,8 +308,8 @@ def test_04b_very_quiet_vocals_early_start(mdx_cfg_sensitive, artifact_dir):
     )
 
 
-def test_04b_default_profile_skips_very_quiet(mdx_cfg_default, artifact_dir):
-    """New default profile intentionally ignores barely audible pre-roll."""
+def test_04b_default_profile_keeps_quiet_phrase_before_louder_one(mdx_cfg_default, artifact_dir):
+    """A quiet first phrase inside the noise estimation window is not mistaken for noise."""
 
     early_onset_ms = 500
     loud_onset_ms = 7000
@@ -347,12 +342,10 @@ def test_04b_default_profile_skips_very_quiet(mdx_cfg_default, artifact_dir):
     wave = synth.add_noise_floor(wave, level_db=-60.0, sr=44100)
     wave = synth.normalize_peak(wave, peak=0.9)
 
-    detected = detect_onset_in_vocal_chunk(
-        vocal_audio=wave, sample_rate=44100, chunk_start_ms=0.0, config=mdx_cfg_default
-    )
+    detected = first_onset(wave, 44100, mdx_cfg_default)
 
-    write_preview_if_enabled(wave, 44100, early_onset_ms, detected, "04b-default-skips-quiet", artifact_dir)
-    assert detected is None, "Default profile should skip barely audible pre-roll"
+    write_preview_if_enabled(wave, 44100, early_onset_ms, detected, "04b-default-quiet-before-loud", artifact_dir)
+    assert_onset(detected, early_onset_ms, tol_ms=200, scenario="04b-default-quiet-before-loud")
 
 
 def test_05_high_noise_floor(mdx_cfg_default, artifact_dir):
@@ -374,9 +367,7 @@ def test_05_high_noise_floor(mdx_cfg_default, artifact_dir):
         sr=44100,
     )
 
-    detected = detect_onset_in_vocal_chunk(
-        vocal_audio=wave, sample_rate=meta["sr"], chunk_start_ms=0.0, config=mdx_cfg_default
-    )
+    detected = first_onset(wave, meta["sr"], mdx_cfg_default)
 
     write_preview_if_enabled(wave, meta["sr"], onset_ms, detected, "05-high-noise-floor", artifact_dir)
     assert_onset(detected, onset_ms, tol_ms=200, scenario="05-high-noise-floor")
@@ -416,9 +407,7 @@ def test_06_instrument_spike_before_onset(mdx_cfg_default, artifact_dir):
             2 * np.pi * 440.0 * np.arange(spike_duration_samples) / meta["sr"]
         )
 
-    detected = detect_onset_in_vocal_chunk(
-        vocal_audio=wave, sample_rate=meta["sr"], chunk_start_ms=0.0, config=mdx_cfg_default
-    )
+    detected = first_onset(wave, meta["sr"], mdx_cfg_default)
 
     write_preview_if_enabled(wave, meta["sr"], onset_ms, detected, "06-instrument-spike", artifact_dir)
     assert_onset(detected, onset_ms, tol_ms=150, scenario="06-instrument-spike")
@@ -442,9 +431,7 @@ def test_07_too_short_energy(mdx_cfg_default, artifact_dir):
     wave = synth.add_noise_floor(wave, level_db=-60.0, sr=44100)
     wave = synth.normalize_peak(wave, peak=0.9)
 
-    detected = detect_onset_in_vocal_chunk(
-        vocal_audio=wave, sample_rate=44100, chunk_start_ms=0.0, config=mdx_cfg_default
-    )
+    detected = first_onset(wave, 44100, mdx_cfg_default)
 
     write_preview_if_enabled(wave, 44100, onset_ms, detected, "07-too-short-energy", artifact_dir)
 
@@ -467,7 +454,7 @@ def test_08_extremely_short_audio(mdx_cfg_default, artifact_dir):
     wave = np.zeros(500)  # Less than one frame
     sr = 44100
 
-    detected = detect_onset_in_vocal_chunk(vocal_audio=wave, sample_rate=sr, chunk_start_ms=0.0, config=mdx_cfg_default)
+    detected = first_onset(wave, sr, mdx_cfg_default)
 
     # No visualization for this edge case (trivial)
 
@@ -513,8 +500,49 @@ def test_09_sensitivity_sweep_abrupt(snr_threshold, abs_threshold, expected_tol_
     # Custom config
     cfg = MdxConfig(onset_snr_threshold=snr_threshold, onset_abs_threshold=abs_threshold)
 
-    detected = detect_onset_in_vocal_chunk(vocal_audio=wave, sample_rate=meta["sr"], chunk_start_ms=0.0, config=cfg)
+    detected = first_onset(wave, meta["sr"], cfg)
 
     scenario_name = f"09-sensitivity-snr{snr_threshold:.1f}-abs{abs_threshold:.3f}"
     write_preview_if_enabled(wave, meta["sr"], onset_ms, detected, scenario_name, artifact_dir)
     assert_onset(detected, onset_ms, tol_ms=expected_tol_ms, scenario=scenario_name)
+
+
+# ============================================================================
+# Onset candidates
+# ============================================================================
+
+
+def _activity(levels_and_durations, start_ms=0.0):
+    """Detect activity in an envelope given as (rms_level, duration_ms) steps."""
+    cfg = MdxConfig()
+    rms_values = np.concatenate([np.full(int(ms / cfg.hop_duration_ms), level) for level, ms in levels_and_durations])
+    return detect_vocal_activity(rms_values, start_ms, cfg)
+
+
+def test_10_active_first_frame_is_onset_at_zero():
+    """Vocals that are active from the first frame of the song start at a genuine 0 ms."""
+    activity = _activity([(0.2, 3000), (0.0, 1000), (0.2, 2000)])
+    assert activity.onsets_ms == [0.0, 4000.0]
+
+
+def test_11_active_first_frame_of_later_region_is_no_onset():
+    """Vocals active at the edge of a later region may have started before it."""
+    activity = _activity([(0.2, 3000), (0.0, 1000), (0.2, 2000)], start_ms=24000.0)
+    assert activity.onsets_ms == [28000.0]
+
+
+def test_12_silent_stem_has_no_onset():
+    activity = _activity([(0.001, 6000)])
+    assert activity.onsets_ms == []
+    assert not activity.active.any()
+
+
+def test_13_vocals_in_noise_window_do_not_raise_threshold():
+    """Fluctuating vocals in the initial window must not hide the phrases that follow."""
+    activity = _activity([(0.05, 300), (0.4, 600), (0.05, 300), (0.0, 1000), (0.1, 1500), (0.0, 800), (0.1, 1500)])
+    assert activity.onsets_ms == [0.0, 2200.0, 4500.0]
+
+
+def test_14_short_pauses_do_not_start_new_onsets():
+    activity = _activity([(0.0, 1000), (0.2, 500), (0.0, 100), (0.2, 500), (0.0, 400), (0.2, 500)])
+    assert activity.onsets_ms == [1000.0, 2500.0]

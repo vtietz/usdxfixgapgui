@@ -1,62 +1,65 @@
 """
-Vocal onset detection logic for MDX provider.
+Vocal activity detection for the MDX provider.
 
-Provides energy-based onset detection on separated vocal stems using:
-- Short-time RMS energy computation
-- Adaptive noise floor estimation
-- SNR-based threshold with hysteresis
-- Energy derivative refinement for precise onset timing
+Turns the energy envelope of a separated vocal stem into voice activity and onset candidates using:
+- Short-time RMS energy
+- Noise floor estimation that tolerates vocals in the initial window
+- Combined SNR and absolute thresholds
 """
 
 import logging
-from typing import Optional, Tuple
+from typing import List, Tuple
 
 import numpy as np
 
 from utils.providers.mdx.config import MdxConfig
+from utils.result_types import VocalActivity
 
 logger = logging.getLogger(__name__)
 
+# Share of frames assumed to be free of vocals when the initial window is not
+QUIET_FRAME_SHARE = 0.2
+# Initial window counts as "already singing" when it is this much louder than the quiet frames
+EARLY_ACTIVITY_RATIO = 2.0
+# The threshold may not exceed this share of the loud level, otherwise a noisy stem hides real vocals
+MAX_THRESHOLD_SHARE = 0.35
+# Vocals must pause this long before a restart counts as a new onset
+MIN_SILENCE_MS = 150.0
 
-def compute_rms(audio: np.ndarray, frame_samples: int, hop_samples: int) -> np.ndarray:
+
+def compute_rms(audio: np.ndarray, frame_samples: int, hop_samples: float) -> np.ndarray:
     """
     Compute short-time RMS energy.
 
     Args:
         audio: Audio signal (mono)
         frame_samples: Frame size in samples
-        hop_samples: Hop size in samples
+        hop_samples: Hop size in samples, may be fractional so frame times never drift
 
     Returns:
         Array of RMS values for each frame
     """
-    # Number of frames
-    num_frames = 1 + (len(audio) - frame_samples) // hop_samples
-
-    if num_frames <= 0:
+    if len(audio) < frame_samples:
         return np.array([])
 
-    # Compute RMS for each frame
-    rms_values = np.zeros(num_frames)
-    for i in range(num_frames):
-        start = i * hop_samples
-        end = start + frame_samples
-        if end <= len(audio):
-            frame = audio[start:end]
-            rms_values[i] = np.sqrt(np.mean(frame**2))
-
-    return rms_values
+    num_frames = 1 + int((len(audio) - frame_samples) / hop_samples)
+    starts = np.round(np.arange(num_frames) * hop_samples).astype(int)
+    starts = starts[starts + frame_samples <= len(audio)]
+    energy = np.concatenate(([0.0], np.cumsum(np.square(audio, dtype=np.float64))))
+    mean_energy = (energy[starts + frame_samples] - energy[starts]) / frame_samples
+    return np.sqrt(np.maximum(mean_energy, 0.0))
 
 
 def estimate_noise_floor(rms_values: np.ndarray, noise_floor_frames: int) -> Tuple[float, float]:
     """
-    Estimate noise floor and standard deviation from initial frames.
+    Estimate noise floor and standard deviation.
 
-    Uses median for robustness against outliers.
+    Uses the initial frames. If those are much louder than the quietest part of the region, vocals are
+    already active there and the quietest frames are used instead.
 
     Args:
         rms_values: Array of RMS values
-        noise_floor_frames: Number of frames to use for estimation
+        noise_floor_frames: Number of initial frames to use for estimation
 
     Returns:
         Tuple of (noise_floor, sigma)
@@ -64,177 +67,64 @@ def estimate_noise_floor(rms_values: np.ndarray, noise_floor_frames: int) -> Tup
     if len(rms_values) == 0:
         return (0.0, 0.0)
 
-    # Use first N frames for noise floor estimation
-    noise_frames = rms_values[: min(noise_floor_frames, len(rms_values))]
+    initial = rms_values[: max(1, noise_floor_frames)]
+    quiet = rms_values[rms_values <= np.quantile(rms_values, QUIET_FRAME_SHARE)]
 
-    if len(noise_frames) == 0:
-        return (0.0, 0.0)
-
-    # Use median for robustness and std for variation
-    noise_floor = float(np.median(noise_frames))
-    noise_sigma = float(np.std(noise_frames))
-
-    return (noise_floor, noise_sigma)
+    noise_frames = initial
+    if np.median(initial) > EARLY_ACTIVITY_RATIO * np.median(quiet):
+        noise_frames = quiet
+    return (float(np.median(noise_frames)), float(np.std(noise_frames)))
 
 
-def detect_onset_in_vocal_chunk(
-    vocal_audio: np.ndarray, sample_rate: int, chunk_start_ms: float, config: MdxConfig
-) -> Optional[float]:
+def compute_threshold(rms_values: np.ndarray, config: MdxConfig) -> float:
+    """Return the RMS level above which a frame counts as vocal activity."""
+    noise_floor_frames = int(config.noise_floor_duration_ms / config.hop_duration_ms)
+    noise_floor, noise_sigma = estimate_noise_floor(rms_values, noise_floor_frames)
+    snr_threshold = noise_floor + config.onset_snr_threshold * noise_sigma
+    loud_limit = MAX_THRESHOLD_SHARE * float(np.quantile(rms_values, 0.95))
+    return max(min(snr_threshold, loud_limit), config.onset_abs_threshold)
+
+
+def find_active_runs(active: np.ndarray) -> List[Tuple[int, int]]:
+    """Return (start, end) frame indices of consecutive active frames, end exclusive."""
+    edges = np.diff(np.concatenate(([0], active.astype(np.int8), [0])))
+    return list(zip(np.flatnonzero(edges == 1).tolist(), np.flatnonzero(edges == -1).tolist()))
+
+
+def detect_vocal_activity(rms_values: np.ndarray, start_ms: float, config: MdxConfig) -> VocalActivity:
     """
-    Detect vocal onset in a vocal stem chunk using silence-to-sound transition.
+    Detect voice activity and onset candidates in the RMS envelope of a vocal stem.
 
-    NEW STRATEGY (silence-centric):
-        1. Convert to mono and compute short-time RMS energy
-        2. Estimate noise floor from initial frames
-        3. Find ALL silence regions (energy below threshold)
-        4. Identify the longest/earliest significant silence
-        5. Return the END of that silence (silence→sound boundary) as the onset
-
-    This approach correctly handles cases where vocals start quietly and get louder,
-    by finding the actual silence boundary rather than the first sustained loud vocal.
+    An onset is sustained activity after a pause. Activity in the very first frame is an onset only at the
+    start of the audio. Elsewhere the vocals may have begun before the analyzed region.
 
     Args:
-        vocal_audio: Numpy array of vocal stem audio (channels, samples)
-        sample_rate: Audio sample rate
-        chunk_start_ms: Chunk start position in original audio (ms)
+        rms_values: RMS envelope with config.hop_duration_ms spacing
+        start_ms: Source-relative position of the first frame
         config: MDX configuration with detection parameters
 
     Returns:
-        Absolute timestamp in milliseconds of onset, or None if not found
+        Voice activity with source-relative onset candidates
     """
-    try:
-        # Convert to mono
-        if vocal_audio.ndim > 1:
-            vocal_mono = np.mean(vocal_audio, axis=0)
+    hop_ms = config.hop_duration_ms
+    if len(rms_values) == 0:
+        return VocalActivity(start_ms, hop_ms, np.zeros(0, dtype=bool))
+
+    threshold = compute_threshold(rms_values, config)
+    active = rms_values > threshold
+
+    onsets: List[float] = []
+    previous_end = None
+    for run_start, run_end in find_active_runs(active):
+        if (run_end - run_start) * hop_ms < config.min_voiced_duration_ms:
+            continue
+        if previous_end is None:
+            is_onset = run_start > 0 or start_ms <= 0
         else:
-            vocal_mono = vocal_audio
+            is_onset = (run_start - previous_end) * hop_ms >= MIN_SILENCE_MS
+        if is_onset:
+            onsets.append(start_ms + run_start * hop_ms)
+        previous_end = run_end
 
-        logger.debug(f"Vocal audio shape: {vocal_audio.shape}, mono shape: {vocal_mono.shape}, dtype: {vocal_mono.dtype}")
-
-        # Compute RMS
-        frame_samples = int((config.frame_duration_ms / 1000.0) * sample_rate)
-        hop_samples = int((config.hop_duration_ms / 1000.0) * sample_rate)
-
-        rms_values = compute_rms(vocal_mono, frame_samples, hop_samples)
-
-        # Guard against empty/short audio
-        if len(rms_values) == 0:
-            logger.warning("RMS values empty (audio too short), no onset detected")
-            return None
-
-        # Estimate noise floor
-        noise_floor_frames = int((config.noise_floor_duration_ms / 1000.0) / (config.hop_duration_ms / 1000.0))
-        # Clamp noise_floor_frames if it exceeds available frames
-        if noise_floor_frames >= len(rms_values):
-            logger.warning(
-                f"Noise floor duration ({noise_floor_frames} frames) >= RMS length ({len(rms_values)}), "
-                f"using entire audio as noise floor"
-            )
-            noise_floor_frames = max(1, len(rms_values) - 1)
-
-        noise_floor, noise_sigma = estimate_noise_floor(rms_values, noise_floor_frames)
-
-        # Detect onset - use BOTH SNR threshold AND absolute threshold
-        snr_threshold = noise_floor + config.onset_snr_threshold * noise_sigma
-        combined_threshold = max(snr_threshold, config.onset_abs_threshold)
-
-        # NEW APPROACH: Find the first significant silence→sound transition
-        hop_samples = int((config.hop_duration_ms / 1000.0) * sample_rate)
-        min_silence_frames = int((config.min_voiced_duration_ms / 1000.0) / (config.hop_duration_ms / 1000.0))
-        min_sound_frames = min_silence_frames  # Sound must also sustain for verification
-
-        # Identify frames below/above threshold
-        below_threshold = rms_values <= combined_threshold
-        above_threshold = ~below_threshold
-
-        # Start search from beginning (don't skip noise floor region - we want to find the FIRST silence)
-        search_start = 0
-
-        # Find first significant silence→sound transition
-        # Strategy: scan forward looking for pattern: [sustained silence] → [sustained sound]
-        onset_frame = None
-        i = search_start
-
-        while i < len(below_threshold) - min_silence_frames - min_sound_frames:
-            # Check if we have sustained silence starting at i
-            if np.all(below_threshold[i : i + min_silence_frames]):
-                # Found sustained silence, now check if followed by sustained sound
-                silence_end = i + min_silence_frames
-
-                # Look for sound starting after the silence
-                for j in range(silence_end, min(silence_end + 50, len(above_threshold) - min_sound_frames)):
-                    # Check if we have sustained sound at position j
-                    if np.all(above_threshold[j : j + min_sound_frames]):
-                        # Found silence→sound transition!
-                        onset_frame = j  # Onset is where sound begins
-                        logger.debug(
-                            f"Found silence→sound transition: silence at frames {i}-{silence_end}, "
-                            f"sound starts at frame {onset_frame}"
-                        )
-                        break
-
-                if onset_frame is not None:
-                    break  # Found the first transition, stop searching
-                else:
-                    # No sound after this silence, skip ahead
-                    i = silence_end
-            else:
-                i += 1
-
-        if onset_frame is None:
-            logger.debug("No silence→sound transition found, falling back to first sustained sound")
-            # Fallback: find first sustained sound (original vocal-centric approach)
-            for i in range(search_start, len(above_threshold) - min_sound_frames):
-                if np.all(above_threshold[i : i + min_sound_frames]):
-                    onset_frame = i
-                    logger.debug(f"Fallback: first sustained sound at frame {onset_frame}")
-                    break
-
-        if onset_frame is None:
-            logger.debug("No onset found")
-            return None
-
-        # Refine onset by looking for energy rise pattern
-        refine_window = min(10, len(rms_values) - onset_frame - 1)  # 10 frames = 200ms
-        if refine_window > 2 and onset_frame < len(rms_values) - 1:
-            window_start = max(search_start, onset_frame - 5)  # Look back slightly
-            window_end = min(onset_frame + refine_window, len(rms_values))
-
-            # Compute energy derivative
-            rms_window = rms_values[window_start:window_end]
-            if len(rms_window) > 1:
-                energy_derivative = np.diff(rms_window)
-
-                if len(energy_derivative) > 0:
-                    # Find first significant positive derivative (rising energy)
-                    mean_derivative = np.mean(np.abs(energy_derivative))
-                    threshold_derivative = mean_derivative * 0.3  # 30% of mean change
-
-                    first_rise_idx = None
-                    for idx, deriv in enumerate(energy_derivative):
-                        if deriv > threshold_derivative:
-                            first_rise_idx = idx
-                            break
-
-                    if first_rise_idx is not None:
-                        # Adjust onset to the rising edge
-                        refined_onset = window_start + first_rise_idx
-                        if refined_onset <= onset_frame:  # Only refine backwards
-                            logger.debug(
-                                f"Refined onset from frame {onset_frame} to {refined_onset} "
-                                f"using energy derivative"
-                            )
-                            onset_frame = refined_onset
-
-        # Convert frame to absolute timestamp
-        onset_offset_ms = (onset_frame * hop_samples / sample_rate) * 1000.0
-        onset_abs_ms = chunk_start_ms + onset_offset_ms
-        logger.debug(
-            f"Onset detected at {onset_abs_ms:.1f}ms "
-            f"(frame {onset_frame}, RMS={rms_values[min(onset_frame, len(rms_values)-1)]:.4f})"
-        )
-        return float(onset_abs_ms)
-
-    except Exception as e:
-        logger.warning(f"MDX onset detection in chunk failed: {e}")
-        return None
+    logger.debug("Vocal activity from %.0fms: threshold=%.4f, %d onset candidates", start_ms, threshold, len(onsets))
+    return VocalActivity(start_ms, hop_ms, active, onsets)

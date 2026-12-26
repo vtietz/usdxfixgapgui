@@ -33,13 +33,13 @@ class UIManager:
         is_enabled = song is not None and not (song.status == SongStatus.PROCESSING)
 
         self.save_current_play_position_btn.setEnabled(is_enabled and self._play_position > 0)
-        # Check if detected_gap exists and is greater than 0
-        has_detected_gap = (
-            (is_enabled and song.gap_info and song.gap_info.detected_gap is not None and song.gap_info.detected_gap > 0)
-            if song
-            else False
-        )
-        self.save_detected_gap_btn.setEnabled(has_detected_gap)
+        # A detected gap of 0 is a real result, a missing detection is None
+        gap_info = song.gap_info if song else None
+        has_detected_gap = gap_info is not None and gap_info.detected_gap is not None
+        self.save_detected_gap_btn.setEnabled(is_enabled and has_detected_gap)
+        self.save_detected_gap_btn.setToolTip(self._detected_gap_tooltip(gap_info))
+        needs_review = song is not None and song.status == SongStatus.REVIEW
+        self.waveform_widget.set_review_notice(self._detected_gap_tooltip(gap_info) if needs_review else "")
         self.keep_original_gap_btn.setEnabled(is_enabled)
         # Play button enabled when song selected and media file exists (not just when backend reports loaded)
         self.play_btn.setEnabled(is_enabled)
@@ -54,12 +54,12 @@ class UIManager:
         self.revert_btn.setEnabled(has_changed_gap)
 
         if song and song.gap_info:
-            detected_gap_text = f"{song.gap_info.detected_gap} ms" if song.gap_info.detected_gap is not None else "0 ms"
-            self.save_detected_gap_btn.setText(f"  Save detected gap ({detected_gap_text})")
+            detected_gap_text = f"Save detected gap ({song.gap_info.detected_gap} ms)"
+            self.save_detected_gap_btn.setText(f"  {detected_gap_text if has_detected_gap else 'No detected gap'}")
             self.keep_original_gap_btn.setText(f"  Keep current gap ({song.gap} ms)")
             self.revert_btn.setText(f"Revert gap ({song.gap_info.original_gap} ms)")
         else:
-            self.save_detected_gap_btn.setText("  Save detected gap (0 ms)")
+            self.save_detected_gap_btn.setText("  No detected gap")
             self.keep_original_gap_btn.setText("  Keep current gap (0 ms)")
             self.revert_btn.setText("Revert gap (0 ms)")
 
@@ -67,6 +67,15 @@ class UIManager:
         self.vocals_btn.setChecked(audio_status == AudioFileStatus.VOCALS)
         # Always show overlay when song is enabled (to show gap markers even when not playing)
         self.waveform_widget.overlay.setVisible(is_enabled)
+
+    @staticmethod
+    def _detected_gap_tooltip(gap_info) -> str:
+        """Explain the proposal, or why there is none."""
+        if gap_info is None or not gap_info.outcome_reason:
+            return "Save AI-detected gap value (A)"
+        if gap_info.detected_gap is None:
+            return f"{gap_info.outcome_reason}. Please review manually."
+        return f"Save AI-detected gap value (A). {gap_info.outcome_reason}."
 
     def set_playback_state(self, is_playing):
         """Update UI for play/pause state"""

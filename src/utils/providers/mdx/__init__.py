@@ -22,9 +22,9 @@ def __getattr__(name):
     elif name == "separate_vocals_chunk":
         from .separator import separate_vocals_chunk
         return separate_vocals_chunk
-    elif name == "detect_onset_in_vocal_chunk":
-        from .detection import detect_onset_in_vocal_chunk
-        return detect_onset_in_vocal_chunk
+    elif name == "detect_vocal_activity":
+        from .detection import detect_vocal_activity
+        return detect_vocal_activity
     elif name == "compute_rms":
         from .detection import compute_rms
         return compute_rms
@@ -44,7 +44,7 @@ __all__ = [
     "ModelLoader",
     "flush_logs",
     "separate_vocals_chunk",
-    "detect_onset_in_vocal_chunk",
+    "detect_vocal_activity",
     "compute_rms",
     "estimate_noise_floor",
     "compute_confidence_score",

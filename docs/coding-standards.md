@@ -74,10 +74,10 @@ Coding standards, principles, and best practices for the USDXFixGap project.
 - `clear_error()` resets to NOT_PROCESSED (neutral ready state)
 
 ### **Status Mapping**
-- **GapInfo is single source of truth** for MATCH/MISMATCH/UPDATED/SOLVED/ERROR
+- **GapInfo is single source of truth** for MATCH/MISMATCH/REVIEW/UPDATED/SOLVED/ERROR
 - Update `gap_info.status`, `Song.status` updates automatically via owner hook
 - **QUEUED/PROCESSING**: Set directly by actions (transient workflow states)
-- **MATCH/MISMATCH/UPDATED/SOLVED/ERROR**: Set via `gap_info.status` mapping
+- **MATCH/MISMATCH/REVIEW/UPDATED/SOLVED/ERROR**: Set via `gap_info.status` mapping
 
 ### **Service Error Communication**
 - Services return results or raise exceptions

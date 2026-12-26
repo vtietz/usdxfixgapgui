@@ -36,10 +36,10 @@ The file is created automatically on first launch. Delete it to reset all settin
 | Key | Default | Notes |
 | --- | --- | --- |
 | `default_detection_time` | `20` (seconds) | Window analyzed when manual detection is triggered. Increase for long intros. |
-| `gap_tolerance` | `400` (ms) | Maximum allowable difference between charted notes and detected vocals before flagging. |
-| `vocal_start_window_sec` | `12` | Initial search radius around the expected gap start. |
-| `vocal_window_increment_sec` | `6` | Amount added when expanding the window after each failed attempt. |
-| `vocal_window_max_sec` | `36` | Hard cap for the auto-expansion process. |
+| `gap_tolerance` | `400` (ms) | Maximum difference between the current and the detected GAP that still counts as a match. |
+| `vocal_start_window_sec` | `12` | How far the GAP may move in the first search. |
+| `vocal_window_increment_sec` | `6` | Amount added after each search without a supported alignment. |
+| `vocal_window_max_sec` | `36` | Largest GAP correction that is searched. Higher values take longer. |
 
 ### [Colors]
 
@@ -73,11 +73,11 @@ These options come directly from `utils.providers.mdx.config.MdxConfig`. Adjust 
 
 | Group | Keys & Defaults | Guidance |
 | --- | --- | --- |
-| **Chunking** | `chunk_duration_ms=12000`, `chunk_overlap_ms=6000` | Longer chunks improve quality but require more memory. Overlap should stay at ~50% to avoid seams. |
+| **Chunking** | `chunk_duration_ms=12000` | Length of the sections separated at a time. Longer sections require more memory. |
 | **Energy analysis** | `frame_duration_ms=25`, `hop_duration_ms=20`, `noise_floor_duration_ms=1200` | Frames below 20 ms add noise, while hops above 30 ms reduce precision. Extend `noise_floor_duration_ms` for long ambient intros. |
-| **Thresholds** | `onset_snr_threshold=5.5`, `onset_abs_threshold=0.025`, `min_voiced_duration_ms=100`, `hysteresis_ms=350` | See [MDX Detection Tuning](#mdx-detection-tuning) for symptom-driven tweaks. |
-| **Search radius** | `initial_radius_ms=7500`, `radius_increment_ms=7500`, `max_expansions=3` | Controls how far the algorithm roams from the charted gap before giving up. |
-| **Performance** | `use_fp16=false`, `tf32=false`, `resample_hz=0`, `early_stop_tolerance_ms=0` | Leave `use_fp16` disabled—Demucs currently expects FP32 weights. `resample_hz` can be set to `32000` on CPU-only systems to reduce load. |
+| **Thresholds** | `onset_snr_threshold=5.5`, `onset_abs_threshold=0.025`, `min_voiced_duration_ms=100` | See [MDX Detection Tuning](#mdx-detection-tuning) for symptom-driven tweaks. |
+| **Performance** | `use_fp16=false`, `tf32=false`, `resample_hz=0` | Leave `use_fp16` disabled—Demucs currently expects FP32 weights. `resample_hz` can be set to `32000` on CPU-only systems to reduce load. |
+| **No longer used** | `chunk_overlap_ms`, `hysteresis_ms`, `initial_radius_ms`, `radius_increment_ms`, `max_expansions`, `early_stop_tolerance_ms` | Still read from existing files but without effect. The search radius is set in `[Detection]`. |
 | **Confidence/preview** | `confidence_threshold=0.55`, `preview_pre_ms=3000`, `preview_post_ms=9000` | Lower the confidence threshold if detections are frequently discarded. Preview windows control how much context the UI plays before/after the gap. |
 
 ### [General]
@@ -138,34 +138,38 @@ The cache is reference-counted and periodically cleaned. You rarely need to purg
 
 ## MDX Detection Tuning
 
-The MDX pipeline separates vocals, measures energy, and backtracks within a hysteresis window to find the earliest sustained rise. Use the tables below to correct systematic errors without rewriting charts manually.
+Detection separates the vocals and measures where they are active. It then looks for the GAP at which the opening phrases of the chart start on a vocal onset and at which charted singing and rests match the voice activity. The current GAP is only a search hint.
+
+A GAP is offered only if several phrases support it and it is clearly better than the alternatives. Otherwise the song gets the status **REVIEW**, the waveform shows the reason, and the current GAP stays as it is.
 
 ### Symptoms → Fixes
 
-**Detection too late (misses early vocals)**
+**REVIEW with "No usable vocal onset found", or quiet phrases are missed**
 
-1. Lower `min_voiced_duration_ms` (100 → 80 → 60 → 50). Captures short syllables but may increase noise hits.
-2. Raise `hysteresis_ms` (350 → 400 → 450 → 500). Looks further back once energy is confirmed.
-3. Decrease `onset_snr_threshold` (5.5 → 5.0 → 4.5). Makes the detector more sensitive to quiet leads.
-4. Decrease `onset_abs_threshold` (0.025 → 0.020 → 0.018). Allows quieter RMS levels.
+1. Decrease `onset_abs_threshold` (0.025 → 0.020 → 0.015). Allows quieter RMS levels.
+2. Decrease `onset_snr_threshold` (5.5 → 5.0 → 4.5). Makes the detector more sensitive to quiet leads.
+3. Lower `min_voiced_duration_ms` (100 → 80 → 60). Captures short syllables but may increase noise hits.
 
-**Detection too early (fires during intros/noise)**
+**REVIEW or wrong GAP because instruments leak into the vocals**
 
-1. Increase `onset_snr_threshold` (5.5 → 6.0 → 6.5). Requires a stronger rise above the noise floor.
-2. Increase `onset_abs_threshold` (0.025 → 0.028 → 0.032). Ignores very soft content.
-3. Lengthen `noise_floor_duration_ms` (1200 → 1500 → 2000). Builds a better baseline for long ambient intros.
-4. Increase `min_voiced_duration_ms` (100 → 150 → 200). Filters out breath noises or plosives.
+1. Increase `onset_abs_threshold` (0.025 → 0.028 → 0.032). Ignores very soft content.
+2. Increase `onset_snr_threshold` (5.5 → 6.0 → 6.5). Requires a stronger rise above the noise floor.
+3. Increase `min_voiced_duration_ms` (100 → 150 → 200). Filters out breath noises or plosives.
 
-Whenever you adjust thresholds, monitor the console with `log_level = DEBUG` to observe calculated RMS, sigma, and thresholds for tricky songs.
+**REVIEW although the GAP is off by more than 36 seconds**
+
+Raise `vocal_window_max_sec` in `[Detection]`.
+
+With `log_level = DEBUG` the log shows the threshold, the number of onsets, and the result of each search radius.
 
 ### Reference Profiles
 
 USDXFixGap now ships with a **strict default profile** that favors avoiding false positives over catching ultra-quiet breaths. Regression tests still cover the **legacy sensitive profile** so you can opt back in when working on whispery intros.
 
-| Profile | `noise_floor_duration_ms` | `onset_snr_threshold` | `onset_abs_threshold` | `hysteresis_ms` | When to use |
-| --- | --- | --- | --- | --- | --- |
-| Default (strict) | 1200 | 5.5 | 0.025 | 350 | Balanced for modern charts; ignores breaths and click bleed |
-| Sensitive (legacy) | 300 | 2.5 | 0.008 | 200 | Recovers very soft syllables; expect more manual cleanup |
+| Profile | `noise_floor_duration_ms` | `onset_snr_threshold` | `onset_abs_threshold` | When to use |
+| --- | --- | --- | --- | --- |
+| Default (strict) | 1200 | 5.5 | 0.025 | Balanced for modern charts; ignores breaths and click bleed |
+| Sensitive (legacy) | 300 | 2.5 | 0.008 | Recovers very soft syllables; expect more manual cleanup |
 
 Switch between profiles by overriding the `[mdx]` keys in `config.ini`. Start from the default values above and only drop into the sensitive profile for songs that still fail detection after symptom-driven tweaks.
 

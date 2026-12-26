@@ -12,6 +12,8 @@ from utils import files
 
 logger = logging.getLogger(__name__)
 
+STATUS_COLUMN = 10
+
 
 class SongTableModel(QAbstractTableModel):
     # Custom signals for bulk loading optimization
@@ -260,6 +262,9 @@ class SongTableModel(QAbstractTableModel):
         elif role == Qt.ItemDataRole.DisplayRole:
             cache_entry = self._row_cache.get(song.path)
             return self._format_column_display(song, column, cache_entry)
+        elif role == Qt.ItemDataRole.ToolTipRole:
+            if column == STATUS_COLUMN and song.status_text != song.status.value:
+                return song.status_text
         elif role == Qt.ItemDataRole.TextAlignmentRole:
             if 3 <= column <= 7 or column == 9:
                 return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter

@@ -165,7 +165,7 @@ class TestGapInfoMultiEntry:
 
         assert gap_info_c.status == GapInfoStatus.NOT_PROCESSED
         assert gap_info_c.original_gap == 0
-        assert gap_info_c.detected_gap == 0
+        assert gap_info_c.detected_gap is None
 
     def test_load_multi_entry_single_entry_fallback(self, tmp_path):
         """Multi-entry file with exactly one entry should use it as fallback"""
@@ -434,7 +434,7 @@ class TestGapInfoMultiEntry:
         # Should remain at default values
         assert gap_info.status == GapInfoStatus.NOT_PROCESSED
         assert gap_info.original_gap == 0
-        assert gap_info.detected_gap == 0
+        assert gap_info.detected_gap is None
 
     def test_save_empty_txt_basename_fails(self, tmp_path):
         """Saving without txt_basename should fail gracefully"""

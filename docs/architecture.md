@@ -295,7 +295,7 @@ class Song:
 **Note**: `SongStatus.NOT_PROCESSED` represents the neutral ready state - the song is loaded and ready for operations, but no gap detection or processing has occurred yet.
 
 #### **Centralized Status Mapping via GapInfo**
-**GapInfo is the single source of truth for MATCH/MISMATCH/UPDATED/SOLVED/ERROR statuses.**
+**GapInfo is the single source of truth for MATCH/MISMATCH/REVIEW/UPDATED/SOLVED/ERROR statuses.**
 
 Actions/services/workers must update `gap_info` fields and status; `Song.status` updates automatically via the owner hook in `_gap_info_updated()`.
 
@@ -308,6 +308,7 @@ Actions/services/workers must update `gap_info` fields and status; `Song.status`
 | `NOT_PROCESSED` | ✅ Yes | Via `clear_error()` only |
 | `MATCH` | ❌ No | Set `gap_info.status = GapInfoStatus.MATCH` |
 | `MISMATCH` | ❌ No | Set `gap_info.status = GapInfoStatus.MISMATCH` |
+| `REVIEW` | ❌ No | Set `gap_info.status = GapInfoStatus.REVIEW` (detection found no supported GAP, `detected_gap` is `None`) |
 | `UPDATED` | ❌ No | Set `gap_info.status = GapInfoStatus.UPDATED` |
 | `SOLVED` | ❌ No | Set `gap_info.status = GapInfoStatus.SOLVED` |
 | `ERROR` | ✅ Conditional | Via `set_error()` for non-gap errors only; gap errors use `gap_info.status = GapInfoStatus.ERROR` |

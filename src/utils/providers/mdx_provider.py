@@ -1,31 +1,19 @@
 """
-Demucs-based vocal separation provider with chunked scanning and energy-based onset detection.
-
-This provider uses Demucs (state-of-the-art audio separation) for vocal separation combined with
-adaptive energy-based onset detection. Unlike full-track separation, it scans audio in chunks
-and stops as soon as the first vocal onset is detected, making it significantly faster
-than traditional approaches while maintaining high accuracy.
-
-Performance: 5-15 seconds per song (GPU), 15-45 seconds (CPU)
-Output: Clean vocal stem (Demucs separated)
-Detection: Energy-based onset on vocal stem
-Confidence: SNR-based (signal-to-noise ratio)
+Demucs-based vocal separation provider with energy-based voice activity detection.
 
 Process:
-    1. Scan audio in overlapping chunks (12s chunks, 50% overlap)
-    2. Run Demucs on each chunk to get vocal stem
-    3. Compute adaptive energy threshold from chunk's noise floor
-    4. Detect vocal onset when RMS > noise_floor + k*sigma for min_duration
-    5. Stop scanning as soon as first onset found (early exit)
-    6. Refine detection in [onset-3s, onset+9s] window for preview
-    7. Optional micro-snap using RMS rise peak
+    1. Separate the requested region section by section with Demucs
+    2. Join the energy envelopes of the vocal stem on one source-relative time grid
+    3. Detect voice activity and onset candidates against an adaptive threshold
+
+The provider reports what is audible. Deciding which GAP fits the chart is up to utils.gap_detection.alignment.
 """
 
 import logging
 import os
 import warnings
 import numpy as np
-from typing import List, Tuple, Optional, Callable
+from typing import Optional, Callable
 import torch
 import torchaudio
 
@@ -36,10 +24,11 @@ from utils.providers.mdx.config import MdxConfig
 from utils.providers.mdx.model_loader import ModelLoader
 from utils.providers.mdx.logging import flush_logs as _flush_logs
 from utils.providers.mdx.separator import separate_vocals_chunk
-from utils.providers.mdx.detection import detect_onset_in_vocal_chunk
 from utils.providers.mdx.confidence import compute_confidence_score
 from utils.providers.mdx.vocals_cache import VocalsCache
-from utils.providers.mdx.audio_compat import load_audio_compat, get_audio_info_compat
+from utils.providers.mdx.vocal_scanner import VocalScanner
+from utils.providers.mdx.audio_compat import load_audio_compat
+from utils.result_types import VocalActivity
 
 # Suppress TorchAudio MP3 warning globally for this module
 warnings.filterwarnings("ignore", message=".*MPEG_LAYER_III.*")
@@ -50,23 +39,9 @@ logger = logging.getLogger(__name__)
 
 class MdxProvider(IDetectionProvider):
     """
-    Demucs-based provider with chunked scanning and energy onset detection.
+    Demucs-based provider with incremental region scanning and energy-based voice activity.
 
-    This provider performs efficient vocal onset detection by scanning audio in chunks,
-    separating vocals with Demucs, and using simple energy-based onset detection on the
-    clean vocal stem. Stops as soon as the first vocal onset is detected.
-
-    Advantages over VAD:
-        - Demucs removes instruments → clean vocal stem
-        - Energy threshold on clean stem is reliable
-        - No PYIN needed (works on clean vocals)
-        - Chunked scanning saves processing time
-        - Early-stop on first detection
-
-    Use Cases:
-        - Fast vocal onset detection with high accuracy
-        - Songs with continuous intro music (where VAD fails)
-        - Reliable AI-based vocal separation for gap detection
+    Separation removes the instruments, so an energy threshold on the vocal stem is a usable activity signal.
     """
 
     def __init__(self, config):
@@ -83,14 +58,15 @@ class MdxProvider(IDetectionProvider):
         # LRU cache for separated vocals (avoid re-separation in compute_confidence)
         self._vocals_cache = VocalsCache()
 
+        # Scanner of the audio file analyzed last
+        self._scanner: Optional[VocalScanner] = None
+        self._scanner_file: Optional[str] = None
+
         logger.debug(
-            "MDX provider initialized: chunk=%sms, SNR_threshold=%s, abs_threshold=%s, initial_radius=±%.1fs, "
-            "max_expansions=%s, device=%s, fp16=%s",
+            "MDX provider initialized: chunk=%sms, SNR_threshold=%s, abs_threshold=%s, device=%s, fp16=%s",
             self.mdx_config.chunk_duration_ms,
             self.mdx_config.onset_snr_threshold,
             self.mdx_config.onset_abs_threshold,
-            self.mdx_config.initial_radius_ms / 1000,
-            self.mdx_config.max_expansions,
             self._device,
             (self.mdx_config.use_fp16 and self._device == "cuda"),
         )
@@ -242,96 +218,40 @@ class MdxProvider(IDetectionProvider):
 
         return destination_vocals_filepath
 
-    def detect_silence_periods(
+    def detect_vocal_activity(
         self,
         audio_file: str,
-        vocals_file: str,
-        original_gap_ms: Optional[float] = None,
+        start_ms: float,
+        end_ms: float,
         check_cancellation: Optional[Callable[[], bool]] = None,
-    ) -> List[Tuple[float, float]]:
+    ) -> VocalActivity:
         """
-        Detect silence periods using expanding window Demucs scanning.
+        Separate vocals in the region and detect voice activity on the stem.
 
-        **Expanding Window Search Strategy** (NEW - optimized for speed and robustness):
-            1. Start with window: [expected_gap ± 7.5s]
-            2. Process chunks in window with Demucs separation
-            3. If no onset found, expand by 7.5s (max 3 expansions = ±30s)
-            4. Only process NEW chunks in each expansion (no redundant work)
-            5. Return FIRST onset closest to expected gap
-
-        **Performance** (compared to previous implementations):
-            - Metadata accurate (±7.5s): 1-2 Demucs calls → 8-15s (GPU), 15-30s (CPU)
-            - Metadata off (±22.5s): 4-6 Demucs calls → 20-40s (GPU), 40-80s (CPU)
-            - Handles wrong metadata gracefully via expansion
-
-        **Optimizations Applied**:
-            - FP16 precision on GPU for faster inference
-            - cuDNN benchmark mode for optimal convolution
-            - CPU thread optimization (uses N-1 cores)
-            - Vocals caching to reuse in compute_confidence()
-            - Optional downsampling to 32kHz for CPU speedup
-            - Tuned parameters: 20ms hop, 300ms min duration
-
-        **Energy-based Onset Detection**:
-            - Estimate noise floor from first ~800ms of chunk
-            - Compute short-time RMS (25ms frames, 20ms hop)
-            - Onset when RMS > max(noise_floor + 6.0*sigma, 0.02 RMS) for ≥300ms
-            - Use 200ms hysteresis for onset refinement
-
-        Args:
-            audio_file: Original audio file for chunked processing
-            vocals_file: Pre-separated vocals (not used - we separate during search)
-            original_gap_ms: Expected gap position from song metadata (for focused search)
-            check_cancellation: Callback returning True if user cancelled
-
-        Returns:
-            List of (start_ms, end_ms) tuples for SILENCE regions
+        The scanner of the current audio file is kept, so growing regions only separate new audio.
 
         Raises:
-            DetectionFailedError: If Demucs scanning fails
+            DetectionFailedError: If scanning fails or is cancelled
         """
-        logger.debug("Detecting onset using fast focused search")
-
-        # Use original gap if provided, otherwise assume vocals at start
-        expected_gap = original_gap_ms if original_gap_ms is not None else 0.0
-
-        # Log device being used
-        device_name = "GPU (CUDA)" if self._device == "cuda" else "CPU"
-        logger.info(f"Starting MDX vocal onset detection on {device_name} (expected gap: {expected_gap:.0f}ms)")
-        _flush_logs()
-        logger.debug(f"Analyzing audio file: {audio_file}")
-        _flush_logs()
-
         try:
-            # Scan for first vocal onset using fast focused search
-            onset_ms = self._scan_chunks_for_onset(audio_file, expected_gap, check_cancellation)
-
-            if onset_ms is None:
-                logger.warning("No vocal onset detected, assuming vocals at start")
-                onset_ms = 0.0
+            if self._scanner is None or self._scanner_file != audio_file:
+                self._scanner = VocalScanner(
+                    audio_file, self.mdx_config, self._separate_vocals_chunk, self._vocals_cache
+                )
+                self._scanner_file = audio_file
 
             logger.info(
-                f"Detected vocal onset at {onset_ms:.1f}ms "
-                f"(expected: {expected_gap:.1f}ms, diff: {abs(onset_ms - expected_gap):.1f}ms)"
+                "Scanning vocals from %.1fs to %.1fs on %s",
+                max(0.0, start_ms) / 1000,
+                end_ms / 1000,
+                "GPU (CUDA)" if self._device == "cuda" else "CPU",
             )
-
-            # Convert onset to silence period
-            # Return one silence period from 0 to onset
-            # Clamp onset to >= 0 to handle float precision issues
-            onset_ms = max(0.0, onset_ms)
-
-            if onset_ms > 0:
-                silence_periods = [(0.0, onset_ms)]
-            else:
-                silence_periods = []
-
-            logger.debug(f"Detected {len(silence_periods)} silence periods")
-            return silence_periods
-
+            _flush_logs()
+            return self._scanner.scan(start_ms, end_ms, check_cancellation)
         except Exception as e:
             if "cancelled" in str(e).lower():
                 raise
-            raise DetectionFailedError(f"MDX onset detection failed: {e}", provider_name="mdx", cause=e)
+            raise DetectionFailedError(f"MDX vocal scan failed: {e}", provider_name="mdx", cause=e)
 
     def compute_confidence(
         self, audio_file: str, detected_gap_ms: float, check_cancellation: Optional[Callable[[], bool]] = None
@@ -362,56 +282,8 @@ class MdxProvider(IDetectionProvider):
         return "mdx"
 
     # ============================================================================
-    # Private helper methods for chunked scanning
+    # Private helper methods
     # ============================================================================
-
-    def _scan_chunks_for_onset(
-        self, audio_file: str, expected_gap_ms: float, check_cancellation: Optional[Callable[[], bool]] = None
-    ) -> Optional[float]:
-        """
-        Expanding window vocal onset detection around expected gap position.
-
-        Strategy: Start with small window, expand only if no onset found.
-        This balances speed (small window when metadata is accurate) with
-        robustness (expands when metadata is wrong).
-
-        Implementation:
-            1. Start with window: [expected_gap ± initial_radius]
-            2. Process chunks in this window with Demucs separation
-            3. If no onset found, expand by radius_increment (max 3 expansions)
-            4. Only process NEW chunks in each expansion (not redundant work)
-            5. Return first onset closest to expected gap
-
-        Performance:
-            - If metadata accurate (±7.5s): 1-2 Demucs calls (~8-15s)
-            - If metadata off (±22.5s): 4-6 Demucs calls (~20-40s)
-            - Falls back gracefully when metadata is very wrong
-
-        Args:
-            audio_file: Path to audio file
-            expected_gap_ms: Expected gap position from song metadata (ms)
-            check_cancellation: Cancellation callback
-
-        Returns:
-            Absolute timestamp in milliseconds of first vocal onset, or None
-        """
-        from utils.providers.mdx.scanner import scan_for_onset
-
-        # Get audio duration (handles M4A automatically)
-        info = get_audio_info_compat(audio_file)
-        total_duration_ms = (info.num_frames / info.sample_rate) * 1000.0
-
-        logger.debug("Using MDX scanner")
-        return scan_for_onset(
-            audio_file=audio_file,
-            expected_gap_ms=expected_gap_ms,
-            model=self._get_demucs_model(),
-            device=self._device,
-            config=self.mdx_config,
-            vocals_cache=self._vocals_cache,
-            total_duration_ms=total_duration_ms,
-            check_cancellation=check_cancellation,
-        )
 
     def _separate_vocals_chunk(
         self, waveform: "torch.Tensor", sample_rate: int, check_cancellation: Optional[Callable[[], bool]] = None
@@ -435,22 +307,4 @@ class MdxProvider(IDetectionProvider):
             device=self._device,
             use_fp16=self.mdx_config.use_fp16,
             check_cancellation=check_cancellation,
-        )
-
-    def _detect_onset_in_vocal_chunk(
-        self, vocal_audio: np.ndarray, sample_rate: int, chunk_start_ms: float
-    ) -> Optional[float]:
-        """
-        Detect vocal onset in a vocal stem chunk (delegates to detection module).
-
-        Args:
-            vocal_audio: Numpy array of vocal stem audio (channels, samples)
-            sample_rate: Audio sample rate
-            chunk_start_ms: Chunk start position in original audio (ms)
-
-        Returns:
-            Absolute timestamp in milliseconds of onset, or None if not found
-        """
-        return detect_onset_in_vocal_chunk(
-            vocal_audio=vocal_audio, sample_rate=sample_rate, chunk_start_ms=chunk_start_ms, config=self.mdx_config
         )

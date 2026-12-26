@@ -39,7 +39,7 @@ class GapActions(BaseActions):
         options = DetectGapWorkerOptions(
             audio_file=song.audio_file,
             txt_file=song.txt_file,
-            notes=song.notes or [],
+            notes=song.notes,
             bpm=song.bpm,
             original_gap=song.gap,
             duration_ms=song.duration_ms,
@@ -125,19 +125,24 @@ class GapActions(BaseActions):
             song.gap_info = GapInfoService.create_for_song_path(song.path)
 
         # Update gap_info with detection results - status mapping happens via owner hook
-        # Assign with safe defaults to satisfy type checker and runtime robustness
-        song.gap_info.original_gap = int(result.original_gap or song.gap_info.original_gap)
-        song.gap_info.detected_gap = int(result.detected_gap or song.gap_info.detected_gap)
-        song.gap_info.diff = int(result.gap_diff or song.gap_info.diff)
+        if result.original_gap is not None:
+            song.gap_info.original_gap = result.original_gap
+        # A cancelled or failed detection has no outcome and keeps the previous proposal
+        if result.outcome is not None:
+            song.gap_info.detection_outcome = result.outcome
+            song.gap_info.outcome_reason = result.reason
+            song.gap_info.detected_gap = result.detected_gap
+            song.gap_info.detected_gap_ms = result.detected_gap_ms
+            song.gap_info.diff = result.gap_diff
+            song.gap_info.confidence = result.confidence
+            song.gap_info.alignment_confidence = result.alignment_confidence
         song.gap_info.silence_periods = result.silence_periods or []
         song.gap_info.duration = int(result.duration_ms) if result.duration_ms else song.gap_info.duration
 
         # Update extended detection metadata
-        song.gap_info.confidence = result.confidence
         song.gap_info.detection_method = result.detection_method
         song.gap_info.preview_wav_path = result.preview_wav_path
         song.gap_info.waveform_json_path = result.waveform_json_path
-        song.gap_info.detected_gap_ms = result.detected_gap_ms
         song.gap_info.tolerance_band_ms = self.config.gap_tolerance
         song.gap_info.error_message = result.error  # Store error message if present
 

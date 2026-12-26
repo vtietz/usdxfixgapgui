@@ -63,10 +63,9 @@ def test_single_song_without_detection(song_actions, app_data, song_without_dete
 
     assert app_data.gap_state is not None
     assert app_data.gap_state.current_gap_ms == 5000
-    # GapInfo.detected_gap defaults to 0, not None - so has_detected_gap is True
-    assert app_data.gap_state.detected_gap_ms == 0
-    assert app_data.gap_state.diff_ms == 5000  # current - detected
-    assert app_data.gap_state.has_detected_gap is True  # 0 is a valid detected gap
+    assert app_data.gap_state.detected_gap_ms is None
+    assert app_data.gap_state.diff_ms is None
+    assert app_data.gap_state.has_detected_gap is False
 
 
 def test_multi_selection_clears_gap_state(song_actions, app_data, song_with_gap, song_without_detection):

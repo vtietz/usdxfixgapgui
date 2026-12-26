@@ -12,11 +12,14 @@ from utils.gap_detection.pipeline import (
     validate_inputs,
     calculate_detection_time,
     normalize_context,
-    detect_gap_from_silence,
-    should_retry_detection,
     perform,
 )
-from utils.result_types import DetectGapResult
+from utils.gap_detection.alignment import ChartTiming
+from utils.result_types import DetectGapResult, DetectionOutcome
+from test_utils.activity_factory import build_activity
+from test_utils.config_stub import ConfigStub
+
+PHRASES = ((0.0, 1500.0), (2300.0, 4000.0), (5500.0, 6500.0), (7400.0, 9600.0), (11000.0, 12000.0))
 
 
 class TestValidateInputs:
@@ -32,10 +35,10 @@ class TestValidateInputs:
         with pytest.raises(FileNotFoundError, match="Audio file not found"):
             validate_inputs("/nonexistent/file.mp3", 5000, None, Mock())
 
-    def test_rejects_negative_gap(self):
-        """Validation catches negative gap value."""
-        with pytest.raises(ValueError, match="Original gap cannot be negative"):
-            validate_inputs(__file__, -1000, None, Mock())
+    def test_accepts_negative_gap(self):
+        """A saved negative GAP can be detected again."""
+        context = normalize_context(__file__, "/tmp", -600, 60000, 60, ConfigStub(), False)
+        assert context.original_gap_ms == -600
 
     def test_rejects_negative_audio_length(self):
         """Validation catches negative audio length."""
@@ -80,63 +83,6 @@ class TestCalculateDetectionTime:
         result = calculate_detection_time(10000, 30)  # 10s gap
         # 30s sufficient, 30 * 1.5 = 45s
         assert result == 45
-
-
-class TestDetectGapFromSilence:
-    """Test pure gap detection logic."""
-
-    def test_returns_zero_for_no_silence(self):
-        """No silence periods means vocals start immediately."""
-        result = detect_gap_from_silence([], 5000)
-        assert result == 0
-
-    def test_finds_first_silence_end(self):
-        """Returns end of first silence period (where vocals start)."""
-        periods = [(0, 1000), (5000, 6000), (10000, 11000)]
-        result = detect_gap_from_silence(periods, 5200)
-        assert result == 1000  # End of FIRST silence = vocal onset
-
-    def test_ignores_later_silence_periods(self):
-        """Ignores silence periods after first one (vocal pauses)."""
-        periods = [(0, 1000), (5000, 6000), (10000, 11000)]
-        result = detect_gap_from_silence(periods, 5900)
-        assert result == 1000  # Still returns first silence end
-
-    def test_returns_first_silence_end_always(self):
-        """Always returns end of first silence period."""
-        periods = [(0, 1000), (5000, 6000)]
-        result = detect_gap_from_silence(periods, 5000)
-        assert result == 1000  # First silence end
-
-    def test_single_silence_period(self):
-        """Typical MDX case: single silence from 0 to onset."""
-        periods = [(0, 2600)]  # Disney Duck Tales scenario
-        result = detect_gap_from_silence(periods, 0)
-        assert result == 2600  # End of silence = vocal onset
-
-
-class TestShouldRetryDetection:
-    """Test retry logic."""
-
-    def test_no_retry_when_gap_within_window(self):
-        """Don't retry if gap is within detection window."""
-        result = should_retry_detection(detected_gap_ms=30000, detection_time_sec=60, audio_length_ms=120000)
-        assert result is False
-
-    def test_no_retry_when_window_covers_full_audio(self):
-        """Don't retry if detection window already covers full audio."""
-        result = should_retry_detection(detected_gap_ms=70000, detection_time_sec=120, audio_length_ms=100000)
-        assert result is False
-
-    def test_retry_when_gap_beyond_window(self):
-        """Retry if gap is beyond window and room to expand."""
-        result = should_retry_detection(detected_gap_ms=70000, detection_time_sec=60, audio_length_ms=120000)
-        assert result is True
-
-    def test_handles_no_audio_length(self):
-        """Handles case when audio length is unknown."""
-        result = should_retry_detection(detected_gap_ms=70000, detection_time_sec=60, audio_length_ms=None)
-        assert result is True
 
 
 class TestGapDetectionContext:
@@ -238,71 +184,81 @@ class TestNormalizeContext:
 
 
 class TestPerform:
-    """Test end-to-end refactored pipeline."""
+    """Test end-to-end pipeline orchestration."""
 
-    @patch("utils.gap_detection.pipeline.get_detection_provider")
-    @patch("utils.gap_detection.pipeline.files")
-    @patch("utils.gap_detection.pipeline.audio")
-    def test_successful_detection(self, mock_audio, mock_files, mock_get_provider):
-        """Complete detection pipeline succeeds."""
-        # Setup mocks
-        mock_audio.get_audio_duration.return_value = 120.0
-        mock_files.get_tmp_path.return_value = "/tmp/song"
-        mock_files.get_vocals_path.return_value = "/tmp/song/vocals.wav"
-
-        mock_provider = Mock()
-        mock_provider.get_method_name.return_value = "mdx"
-        mock_provider.get_vocals_file.return_value = "/tmp/song/vocals.wav"
-        # MDX returns single silence period from start to vocal onset
-        mock_provider.detect_silence_periods.return_value = [(0, 5500)]
-        mock_provider.compute_confidence.return_value = 0.95
-        mock_get_provider.return_value = mock_provider
-
-        # Execute
-        result = perform(
-            audio_file=__file__,
-            tmp_root="/tmp",
-            original_gap=5000,
-            audio_length=None,
-            default_detection_time=60,
-            config=Mock(),
-            overwrite=False,
+    @staticmethod
+    def _run(vocal_phrases, original_gap, chart=ChartTiming(PHRASES)):
+        provider = Mock()
+        provider.get_method_name.return_value = "mdx"
+        provider.get_vocals_file.return_value = "/tmp/song/vocals.wav"
+        provider.detect_vocal_activity.side_effect = lambda _file, start, end, _cancel: build_activity(
+            vocal_phrases, max(0.0, start), end
         )
-
-        # Verify
+        provider.compute_confidence.return_value = 0.95
+        with (
+            patch("utils.gap_detection.pipeline.get_detection_provider", return_value=provider),
+            patch("utils.gap_detection.pipeline.files") as mock_files,
+        ):
+            mock_files.get_vocals_path.return_value = "/tmp/song/vocals.wav"
+            result = perform(
+                audio_file=__file__,
+                tmp_root="/tmp",
+                original_gap=original_gap,
+                audio_length=120000,
+                default_detection_time=60,
+                config=ConfigStub(),
+                overwrite=False,
+                chart=chart,
+            )
         assert isinstance(result, DetectGapResult)
-        assert result.detected_gap == 5500  # End of first silence = vocal onset
+        return result, provider
+
+    def test_successful_detection(self):
+        """A supported alignment yields a concrete GAP."""
+        result, _ = self._run([(5500 + s, 5500 + e) for s, e in PHRASES], original_gap=5000)
+
+        assert result.outcome == DetectionOutcome.SUPPORTED
+        assert result.detected_gap == 5500
+        assert result.silence_periods == [(0.0, 5500.0)]
         assert result.detection_method == "mdx"
         assert result.confidence == 0.95
-        assert len(result.silence_periods) == 1
 
-    @patch("utils.gap_detection.pipeline.get_detection_provider")
-    @patch("utils.gap_detection.pipeline.files")
-    @patch("utils.gap_detection.pipeline.audio")
-    def test_handles_no_silence_periods(self, mock_audio, mock_files, mock_get_provider):
-        """Handles case with no silence periods (vocals start immediately)."""
-        mock_audio.get_audio_duration.return_value = 120.0
-        mock_files.get_tmp_path.return_value = "/tmp/song"
-        mock_files.get_vocals_path.return_value = "/tmp/song/vocals.wav"
+    def test_genuine_zero_is_a_result(self):
+        """Vocals starting with the audio give a supported GAP of 0."""
+        result, _ = self._run(PHRASES, original_gap=900)
 
-        mock_provider = Mock()
-        mock_provider.get_method_name.return_value = "mdx"
-        mock_provider.get_vocals_file.return_value = "/tmp/song/vocals.wav"
-        mock_provider.detect_silence_periods.return_value = []
-        mock_provider.compute_confidence.return_value = 0.5
-        mock_get_provider.return_value = mock_provider
-
-        result = perform(
-            audio_file=__file__,
-            tmp_root="/tmp",
-            original_gap=5000,
-            audio_length=120000,
-            default_detection_time=60,
-            config=Mock(),
-            overwrite=False,
-        )
-
+        assert result.outcome == DetectionOutcome.SUPPORTED
         assert result.detected_gap == 0
+        assert result.detected_gap_ms == 0
+        assert result.silence_periods == []
+
+    def test_missing_onset_is_not_zero(self):
+        """Without vocals there is no GAP, no onset strength, and the search was widened to its limit."""
+        result, provider = self._run([], original_gap=5000)
+
+        assert result.outcome == DetectionOutcome.NO_ONSET
+        assert result.detected_gap is None
+        assert result.detected_gap_ms is None
+        assert result.silence_periods == []
+        provider.compute_confidence.assert_not_called()
+        starts = [call.args[1] for call in provider.detect_vocal_activity.call_args_list]
+        assert starts == [5000 - radius * 1000 for radius in (12, 18, 24, 30, 36)]
+
+    def test_widens_search_for_distant_alignment(self):
+        """A GAP that is off by more than the first radius is found by a wider search."""
+        result, provider = self._run([(25000 + s, 25000 + e) for s, e in PHRASES], original_gap=5000)
+
+        assert result.detected_gap == 25000
+        assert 1 < provider.detect_vocal_activity.call_count < 5
+
+    def test_unverifiable_chart_is_uncertain_after_one_search(self):
+        """Widening cannot help a chart without enough phrases."""
+        chart = ChartTiming(PHRASES[:1])
+        result, provider = self._run([(5000.0, 6500.0)], original_gap=5000, chart=chart)
+
+        assert result.outcome == DetectionOutcome.UNCERTAIN
+        assert result.detected_gap is None
+        assert provider.detect_vocal_activity.call_count == 1
 
     def test_raises_on_invalid_inputs(self):
         """Pipeline raises appropriate errors for invalid inputs."""
@@ -315,4 +271,5 @@ class TestPerform:
                 default_detection_time=60,
                 config=Mock(),
                 overwrite=False,
+                chart=ChartTiming(),
             )
