@@ -184,7 +184,7 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS Executable (Apple Silicon)
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: Checkout code
@@ -257,10 +257,6 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
-
-      - name: Install system dependencies
-        run: |
-          brew install portaudio ffmpeg
 
       - name: Install Python dependencies
         run: |

@@ -97,7 +97,7 @@ jobs:
 
   build-macos-arm64:
     if: contains(github.event.inputs.platforms, 'macos-arm64')
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       matrix:
         build_type: ['onefile', 'portable']
